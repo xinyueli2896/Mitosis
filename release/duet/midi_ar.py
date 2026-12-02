@@ -192,15 +192,143 @@ class MidiAR(L.LightningModule):
         return undelay(seq, K)
 
 
+# ---------------------------------------------------------------- cp layout
+
+def _future_mask(n, device, dtype):
+    return torch.triu(torch.full((n, n), float('-inf'), device=device), 1).to(dtype)
+
+
+class MidiCP(L.LightningModule):
+    """The cp transformer's layout (cp_transformer.py) over codec frames.
+
+    A global RoFormer runs causally over 20 ms frames. Each frame's K codes
+    are one compound token: a local encoder (bidirectional, over <sos> q0..qK-1)
+    turns them into the global input vector, and a local decoder predicts
+    q0..qK-1 one after another from the global output, so codebook k is
+    predicted knowing codebooks 0..k-1 of the same frame (no delay pattern).
+    Local tokens are codebook-specific: token = k * n_codes + code.
+    Sizes follow cp_transformer.py (size 1: 768 wide, 12 layers, 12 heads;
+    local encoder and decoder 3 layers, 8 heads, 768 feed-forward).
+    """
+
+    SIZES = dict(hidden=[512, 768, 1024, 1280], layers=[6, 12, 24, 32], heads=[8, 12, 16, 16],
+                 inter=[1024, 3072, 4096, 5120])
+
+    def __init__(self, codec_ckpt, size=1, dropout=0.1, lr=1e-4, total_steps=500000, warmup=4000, context=50,
+                 max_frames=2048, local_layers=3, local_heads=8, local_inter=768):
+        super().__init__()
+        self.save_hyperparameters()
+        from transformers.models.roformer.modeling_roformer import RoFormerConfig, RoFormerEncoder
+        self.codec = midi_rvq.MidiRVQ.load_from_checkpoint(codec_ckpt, map_location='cpu', weights_only=False)
+        self.codec.requires_grad_(False)
+        self.K, self.V = self.codec.hparams.n_q, self.codec.hparams.n_codes
+        self.sos = self.K * self.V  # local <sos>
+        h = self.SIZES['hidden'][size]
+        cfg = lambda **kw: RoFormerConfig(hidden_size=h, hidden_act='gelu', hidden_dropout_prob=dropout,
+                                          attention_probs_dropout_prob=dropout, **kw)
+        self.model = RoFormerEncoder(cfg(num_hidden_layers=self.SIZES['layers'][size],
+                                         num_attention_heads=self.SIZES['heads'][size],
+                                         intermediate_size=self.SIZES['inter'][size],
+                                         max_position_embeddings=max_frames, is_decoder=True))
+        local = dict(num_hidden_layers=local_layers, num_attention_heads=local_heads, intermediate_size=local_inter,
+                     max_position_embeddings=self.K + 2)
+        self.local_encoder = RoFormerEncoder(cfg(**local))
+        self.local_decoder = RoFormerEncoder(cfg(is_decoder=True, **local))
+        self.local_embedding = nn.Embedding(self.K * self.V + 1, h)
+        self.final_decoder = nn.Linear(h, self.K * self.V)
+        self.global_sos = nn.Parameter(torch.randn(h))
+        for m in (self.model, self.local_encoder, self.local_decoder, self.local_embedding, self.final_decoder):
+            m.apply(self._init)
+
+    # shared with the MusicGen layout: frozen-codec codes, logging, optimizer and schedule
+    _init = staticmethod(MidiAR._init)
+    codes = MidiAR.codes
+    training_step = MidiAR.training_step
+    validation_step = MidiAR.validation_step
+    configure_optimizers = MidiAR.configure_optimizers
+
+    def tokens(self, codes):
+        """codes [..., K] -> codebook-specific local tokens [..., K]."""
+        return codes.long() + self.V * torch.arange(self.K, device=codes.device)
+
+    def local_encode(self, tok):
+        """tok [N, K] -> frame vectors [N, h] and the decoder's teacher-forced inputs [N, K, h]."""
+        x = torch.cat([torch.full_like(tok[:, :1], self.sos), tok], 1)
+        emb = self.local_embedding(x)
+        return self.local_encoder(emb)[0][:, 0], emb[:, :-1]
+
+    def local_logits(self, h, emb):
+        """Global outputs h [N, h] + inputs [<sos>, q0..qK-2] [N, K, h] -> logits [N, K, K*V]."""
+        x = torch.cat([h[:, None], emb[:, 1:]], 1)
+        out = self.local_decoder(x, attention_mask=_future_mask(x.shape[1], x.device, x.dtype))[0]
+        return self.final_decoder(out)
+
+    def global_inputs(self, tok):
+        B, T, K = tok.shape
+        h, emb = self.local_encode(tok.reshape(B * T, K))
+        return h.view(B, T, -1), emb
+
+    def losses(self, roll):
+        tok = self.tokens(self.codes(roll))  # [B, T, K]
+        B, T, K = tok.shape
+        h, emb = self.global_inputs(tok)
+        h = torch.cat([self.global_sos.to(h.dtype).expand(B, 1, -1), h[:, :-1]], 1)
+        h = self.model(h, attention_mask=_future_mask(T, h.device, h.dtype))[0]
+        logits = self.local_logits(h.reshape(B * T, -1), emb).float().view(B, T, K, -1)
+        # each position only competes within its own codebook
+        logits = logits.view(B, T, K, K, self.V).diagonal(dim1=2, dim2=3).permute(0, 1, 3, 2)  # [B, T, K, V]
+        ce = F.cross_entropy(logits.permute(0, 3, 1, 2), tok - self.V * torch.arange(K, device=tok.device),
+                             reduction='none')  # [B, T, K]
+        per_k = ce.mean((0, 1))
+        return per_k.mean(), per_k
+
+    @torch.no_grad()
+    def generate(self, n_frames, prompt=None, batch=1, temperature=1.0, top_k=250):
+        """Codes [B, n_frames, K], continuing `prompt` codes [B, P, K] if given."""
+        dev = self.device
+        B = batch if prompt is None else len(prompt)
+        out = [] if prompt is None else list(prompt.to(dev).long().unbind(1))
+        h = self.global_sos.view(1, 1, -1).expand(B, 1, -1)
+        if out:
+            h = torch.cat([h, self.global_inputs(self.tokens(torch.stack(out, 1)))[0].to(h.dtype)], 1)
+        past, nxt = None, h
+        for t in range(len(out), n_frames):
+            mask = _future_mask(nxt.shape[1], dev, nxt.dtype) if past is None else None
+            g, past = self.model(nxt, attention_mask=mask, past_key_values=past, use_cache=True, return_dict=False)
+            codes = self.sample_frame(g[:, -1], temperature, top_k)  # [B, K]
+            out.append(codes)
+            nxt = self.global_inputs(self.tokens(codes[:, None]))[0].to(g.dtype)
+        return torch.stack(out, 1)
+
+    def sample_frame(self, g, temperature, top_k):
+        B, codes, past, x = g.shape[0], [], None, g[:, None]
+        for k in range(self.K):
+            o, past = self.local_decoder(x, past_key_values=past, use_cache=True, return_dict=False)
+            logits = self.final_decoder(o[:, -1])[:, k * self.V:(k + 1) * self.V].float() / max(temperature, 1e-5)
+            if top_k:
+                kth = logits.topk(min(top_k, self.V), -1).values[..., -1:]
+                logits = logits.masked_fill(logits < kth, -float('inf'))
+            c = torch.multinomial(logits.softmax(-1), 1)[:, 0]
+            codes.append(c)
+            x = self.local_embedding(c + k * self.V)[:, None]
+        return torch.stack(codes, -1)
+
+
 # ---------------------------------------------------------------- stages
 
 def train(args):
     n_gpus = max(torch.cuda.device_count(), 1)
     mix = (f'+{os.path.basename(args.mix_data)}{args.mix_frac:g}' if args.mix_data and args.mix_frac > 0 else '')
-    model = MidiAR(args.codec, d=args.d, layers=args.layers, heads=args.heads, dropout=args.dropout, lr=args.lr,
-                   total_steps=args.max_steps, warmup=args.warmup, context=args.context)
+    if args.arch == 'cp':
+        model = MidiCP(args.codec, size=args.size, dropout=args.dropout, lr=args.lr, total_steps=args.max_steps,
+                       warmup=args.warmup, context=args.context, max_frames=max(2048, args.frames + 1))
+        arch = f'cp{args.size}'
+    else:
+        model = MidiAR(args.codec, d=args.d, layers=args.layers, heads=args.heads, dropout=args.dropout, lr=args.lr,
+                       total_steps=args.max_steps, warmup=args.warmup, context=args.context)
+        arch = f'd{args.d}x{args.layers}'
     # the name holds no GPU count, so a resubmit on another number of GPUs still resumes
-    name = args.run_name or f'midi_ar_{os.path.basename(args.data)}{mix}_q{model.K}_d{args.d}x{args.layers}'
+    name = args.run_name or f'midi_ar_{os.path.basename(args.data)}{mix}_q{model.K}_{arch}'
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     win = args.frames + 2 * args.context
     tr = RollDataset(args.data, win, args.batch_size, split='all' if args.val_data else 'train', stretch=args.stretch)
@@ -247,7 +375,9 @@ def sample(args):
     # the codec's weights travel in the AR checkpoint; --codec only names a file to build it from when the
     # path recorded at training time does not exist here (e.g. on another machine)
     over = {'codec_ckpt': args.codec} if args.codec else {}
-    model = MidiAR.load_from_checkpoint(args.ckpt, map_location='cpu', weights_only=False, **over).to(device).eval()
+    hp = torch.load(args.ckpt, map_location='cpu', weights_only=False)['hyper_parameters']
+    cls = MidiCP if 'size' in hp else MidiAR
+    model = cls.load_from_checkpoint(args.ckpt, map_location='cpu', weights_only=False, **over).to(device).eval()
     os.makedirs(args.out, exist_ok=True)
     n_frames = int(args.seconds * 1000 / CODEC_MS)
     P = int(args.prompt_seconds * 1000 / CODEC_MS)
@@ -284,6 +414,9 @@ def main():
     t.add_argument('--mix_data', default=None, help='a second corpus mixed in at --mix_frac, e.g. data/maestro_train_midi')
     t.add_argument('--mix_frac', type=float, default=0.15)
     t.add_argument('--val_data', default=None, help='e.g. data/maestro_val_midi')
+    t.add_argument('--arch', choices=['musicgen', 'cp'], default='musicgen',
+                   help='musicgen: delay pattern, one transformer; cp: cp_transformer.py layout (global + local)')
+    t.add_argument('--size', type=int, default=1, help='cp: cp_transformer.py size (0..3; 1 = 768 x 12)')
     t.add_argument('--d', type=int, default=1024)
     t.add_argument('--layers', type=int, default=24)
     t.add_argument('--heads', type=int, default=16)

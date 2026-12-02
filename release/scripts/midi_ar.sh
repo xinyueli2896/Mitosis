@@ -14,8 +14,13 @@
 #   CODEC         codec checkpoint, or its run folder ckpt/<run>/ (the
 #                 highest val_note_f1 in it)                      train
 #   CORPUS (aria_dedup) MIX_DATA MIX_FRAC (0.15) VAL_DATA (maestro_val_midi)
-#   WIDTH (1024) LAYERS (24) HEADS (16) FRAMES (1500 = 30 s) CONTEXT (50)
-#   BATCH_SIZE (8 per GPU) ACCUMULATE (1) LR (3e-4) WARMUP (4000)
+#   ARCH          musicgen (delay pattern, one transformer) or cp (the
+#                 cp_transformer.py layout: global RoFormer over frames,
+#                 local encoder/decoder over each frame's codes)
+#   SIZE (1)      cp: cp_transformer.py size (0..3; 1 = 768 wide x 12 layers)
+#   WIDTH (1024) LAYERS (24) HEADS (16)   musicgen only
+#   FRAMES (1500 = 30 s) CONTEXT (50)
+#   BATCH_SIZE (8 per GPU) ACCUMULATE (1) LR (3e-4 musicgen, 1e-4 cp) WARMUP (4000)
 #   MAX_STEPS (500000) VAL_EVERY (2000) WANDB (0) RUN_NAME
 #   CKPT          AR checkpoint or run folder (the lowest val_loss)   sample
 #   EVAL_DATA (maestro_val_midi) N (8) SECONDS_PER_PIECE (30)
@@ -40,7 +45,9 @@ train)
     C=$(pick_ckpt "$CODEC" val_note_f1 max); echo "codec $C"
     CORPUS="${CORPUS:-aria_dedup}"
     need "data/$CORPUS.notes.bin" "build it with scripts/prep_data.sh"
-    args=(--codec "$C" --data "data/$CORPUS" --d "${WIDTH:-1024}" --layers "${LAYERS:-24}" --heads "${HEADS:-16}"
+    ARCH="${ARCH:-musicgen}"; [[ "$ARCH" == cp ]] && LR="${LR:-1e-4}"
+    args=(--codec "$C" --data "data/$CORPUS" --arch "$ARCH" --size "${SIZE:-1}"
+          --d "${WIDTH:-1024}" --layers "${LAYERS:-24}" --heads "${HEADS:-16}"
           --frames "${FRAMES:-1500}" --context "${CONTEXT:-50}" --batch_size "${BATCH_SIZE:-8}"
           --accumulate "${ACCUMULATE:-1}" --lr "${LR:-3e-4}" --warmup "${WARMUP:-4000}"
           --max_steps "${MAX_STEPS:-500000}" --val_every "${VAL_EVERY:-2000}" --stretch "${STRETCH:-0.1}"
