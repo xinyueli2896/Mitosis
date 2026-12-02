@@ -225,24 +225,41 @@ class ResBlock(nn.Module):
 
 
 class Stack(nn.Module):
-    """[B, C_in, T] -> [B, C_out, T]: conv in, dilated residual blocks, bidirectional transformer, conv out."""
+    """[B, C_in, T] -> [B, C_out, T * up / down]: conv in, dilated residual blocks, bidirectional transformer, conv out.
 
-    def __init__(self, c_in, c_out, d, n_res, n_attn, heads=8):
+    down > 1 (encoder): residual blocks at the input rate, then a strided conv
+    to T / down before the transformer. up > 1 (decoder): transformer at the
+    input rate, then a transposed conv to T * up and the residual blocks there.
+    """
+
+    def __init__(self, c_in, c_out, d, n_res, n_attn, heads=8, down=1, up=1):
         super().__init__()
         self.inp = nn.Conv1d(c_in, d, 3, padding=1)
         self.res = nn.Sequential(*[ResBlock(d, 2 ** (i % 4)) for i in range(n_res)])
+        self.down = nn.Conv1d(d, d, 2 * down, stride=down, padding=down // 2) if down > 1 else None
+        self.up = nn.ConvTranspose1d(d, d, 2 * up, stride=up, padding=up // 2) if up > 1 else None
         layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0.0, batch_first=True, norm_first=True)
         self.attn = nn.TransformerEncoder(layer, n_attn) if n_attn else None
         self.out = nn.Sequential(nn.GroupNorm(1, d), nn.GELU(), nn.Conv1d(d, c_out, 1))
 
+    def _attn(self, h):
+        if self.attn is None:
+            return h
+        T = h.shape[-1]
+        pos = torch.arange(T, device=h.device)[:, None] / 10000 ** (torch.arange(0, h.shape[1], 2, device=h.device) / h.shape[1])
+        pe = torch.zeros(T, h.shape[1], device=h.device, dtype=h.dtype)
+        pe[:, 0::2], pe[:, 1::2] = torch.sin(pos), torch.cos(pos)
+        return self.attn(h.transpose(1, 2) + pe).transpose(1, 2)
+
     def forward(self, x):
-        h = self.res(self.inp(x))
-        if self.attn is not None:
-            T = h.shape[-1]
-            pos = torch.arange(T, device=h.device)[:, None] / 10000 ** (torch.arange(0, h.shape[1], 2, device=h.device) / h.shape[1])
-            pe = torch.zeros(T, h.shape[1], device=h.device, dtype=h.dtype)
-            pe[:, 0::2], pe[:, 1::2] = torch.sin(pos), torch.cos(pos)
-            h = self.attn(h.transpose(1, 2) + pe).transpose(1, 2)
+        h = self.inp(x)
+        if self.up is None:
+            h = self.res(h)
+        if self.down is not None:
+            h = self.down(h)
+        h = self._attn(h)
+        if self.up is not None:
+            h = self.res(self.up(h))
         return self.out(h)
 
 
@@ -334,15 +351,16 @@ class ResidualVQ(nn.Module):
 
 class MidiRVQ(L.LightningModule):
     def __init__(self, n_q=4, n_codes=1024, dim=128, d=512, n_res=8, n_attn=4, lr=3e-4, total_steps=200000,
-                 onset_pos_weight=10.0, commit_weight=0.25):
+                 onset_pos_weight=10.0, commit_weight=0.25, stride=1):
         super().__init__()
         self.save_hyperparameters()
-        self.enc = Stack(3 * N_KEYS, dim, d, n_res, n_attn)
+        self.stride = stride  # roll frames per code frame (1: a code frame every 20 ms)
+        self.enc = Stack(3 * N_KEYS, dim, d, n_res, n_attn, down=stride)
         self.rvq = ResidualVQ(n_q, n_codes, dim)
-        self.dec = Stack(dim, N_KEYS * (2 + N_VEL), d, n_res, n_attn)
+        self.dec = Stack(dim, N_KEYS * (2 + N_VEL), d, n_res, n_attn, up=stride)
 
     def encode(self, roll):
-        """roll [B, 3, 88, T] -> codes [B, T, n_q]."""
+        """roll [B, 3, 88, T] -> codes [B, T / stride, n_q] (T a multiple of stride)."""
         return self.rvq(self.enc(roll.flatten(1, 2)))[1]
 
     def _heads(self, h):
@@ -351,7 +369,7 @@ class MidiRVQ(L.LightningModule):
         return h[:, :, 0], h[:, :, 1], h[:, :, 2:]  # onset, frame [B, 88, T]; velocity [B, 88, 16, T]
 
     def decode(self, codes):
-        """codes [B, T, n_q] -> onset prob, frame prob [B, 88, T], velocity bin [B, 88, T]."""
+        """codes [B, T, n_q] -> onset prob, frame prob [B, 88, T * stride], velocity bin [B, 88, T * stride]."""
         on, fr, vel = self._heads(self.dec(self.rvq.decode_codes(codes)))
         return torch.sigmoid(on), torch.sigmoid(fr), vel.argmax(2)
 
@@ -405,14 +423,18 @@ class MidiRVQ(L.LightningModule):
 
 @torch.no_grad()
 def encode_piece(model, notes, n_frames, device, window=1000, context=100):
-    """Codes [n_frames, n_q] for a whole piece, in windows with `context` frames of real input on each side."""
-    out = np.zeros((n_frames, model.hparams.n_q), np.int16)
-    for s in range(0, n_frames, window):
-        a, b = max(0, s - context), min(n_frames, s + window + context)
+    """Codes [ceil(n_frames / stride), n_q] for a whole piece (n_frames roll frames of 20 ms), in windows
+    with `context` roll frames of real input on each side."""
+    st = model.stride
+    window, context = -(-window // st) * st, -(-context // st) * st  # whole code frames
+    n_pad = -(-n_frames // st) * st
+    out = np.zeros((n_pad // st, model.hparams.n_q), np.int16)
+    for s in range(0, n_pad, window):
+        a, b = max(0, s - context), min(n_pad, s + window + context)
         roll = torch.from_numpy(notes_to_roll(notes, a * CODEC_MS, b - a))[None].to(device)
         codes = model.encode(roll)[0].cpu().numpy()
-        e = min(s + window, n_frames)
-        out[s:e] = codes[s - a:e - a]
+        e = min(s + window, n_pad)
+        out[s // st:e // st] = codes[(s - a) // st:(e - a) // st]
     return out
 
 
@@ -426,14 +448,19 @@ def decode_piece(model, codes, device, window=1000, context=100, threshold=0.5, 
 
 @torch.no_grad()
 def decode_probs(model, codes, device, window=1000, context=100):
-    """Onset and frame probabilities and velocity bins [88, T] from codes [T, n_q]."""
+    """Onset and frame probabilities and velocity bins [88, T * stride] from codes [T, n_q] (window, context in
+    roll frames)."""
+    st = model.stride
+    window, context = max(1, window // st), -(-context // st)  # in code frames
     T = len(codes)
-    on_p, fr_p, vel = (np.zeros((N_KEYS, T), np.float32), np.zeros((N_KEYS, T), np.float32), np.zeros((N_KEYS, T), np.int64))
+    on_p, fr_p, vel = (np.zeros((N_KEYS, T * st), np.float32), np.zeros((N_KEYS, T * st), np.float32),
+                       np.zeros((N_KEYS, T * st), np.int64))
     for s in range(0, T, window):
         a, b = max(0, s - context), min(T, s + window + context)
         o, f, v = model.decode(torch.from_numpy(np.asarray(codes[a:b], np.int64))[None].to(device))
         e = min(s + window, T)
-        on_p[:, s:e], fr_p[:, s:e], vel[:, s:e] = (t[0, :, s - a:e - a].float().cpu().numpy() for t in (o, f, v))
+        on_p[:, s * st:e * st], fr_p[:, s * st:e * st], vel[:, s * st:e * st] = (
+            t[0, :, (s - a) * st:(e - a) * st].float().cpu().numpy() for t in (o, f, v))
     return on_p, fr_p, vel
 
 
@@ -447,10 +474,13 @@ def load(ckpt, device):
 def train(args):
     n_gpus = max(torch.cuda.device_count(), 1)
     mix = (f'+{os.path.basename(args.mix_data)}{args.mix_frac:g}' if args.mix_data and args.mix_frac > 0 else '')
-    name = args.run_name or (f'midi_rvq_{os.path.basename(args.data)}{mix}_q{args.n_q}x{args.n_codes}_d{args.d}'
+    if args.stride not in (1, 2, 4, 8, 16) or args.frames % args.stride:
+        raise SystemExit(f'--stride must be 1, 2, 4, 8 or 16 and divide --frames ({args.frames})')
+    st = f'_s{args.stride}' if args.stride > 1 else ''
+    name = args.run_name or (f'midi_rvq_{os.path.basename(args.data)}{mix}_q{args.n_q}x{args.n_codes}_d{args.d}{st}'
                              f'_batch{args.batch_size * n_gpus}')
     model = MidiRVQ(n_q=args.n_q, n_codes=args.n_codes, dim=args.dim, d=args.d, n_res=args.n_res, n_attn=args.n_attn,
-                    lr=args.lr, total_steps=args.max_steps)
+                    lr=args.lr, total_steps=args.max_steps, stride=args.stride)
     # with a separate validation corpus the main corpus needs no held-out pieces
     tr = RollDataset(args.data, args.frames, args.batch_size, split='all' if args.val_data else 'train',
                      stretch=args.stretch)
@@ -483,7 +513,7 @@ def train(args):
                         check_val_every_n_epoch=None, gradient_clip_val=1.0, logger=logger,
                         num_sanity_val_steps=0 if resume else 1, strategy=strategy)
     print(f'run {name}: {args.data}, {args.frames} frames ({args.frames * CODEC_MS / 1000:.0f} s) per window, '
-          f'{args.n_q} x {args.n_codes} codes per 20 ms', flush=True)
+          f'{args.n_q} x {args.n_codes} codes per {CODEC_MS * args.stride} ms', flush=True)
     dl = lambda ds: DataLoader(ds, batch_size=None, num_workers=args.workers, persistent_workers=args.workers > 0)
     trainer.fit(model, dl(tr), dl(va), ckpt_path=resume)
 
@@ -564,6 +594,8 @@ def export(args):
     model = load(args.ckpt, device)
     c = Corpus(args.data)
     paired = os.path.isfile(args.data + '.code_start.npy')
+    if paired and model.stride != 1:
+        raise SystemExit(f'codec stride {model.stride}: its codes cannot be row-aligned with 50 Hz EnCodec codes')
     if paired:
         start = np.load(args.data + '.code_start.npy')
         total = len(np.load(args.data + '.codes.npy', mmap_mode='r'))
@@ -571,10 +603,12 @@ def export(args):
     else:
         length = c.length_ms // CODEC_MS + 1
         start = np.cumsum(np.r_[0, length[:-1]])
+    length = -(-length // model.stride)  # code frames
+    start = np.cumsum(np.r_[0, length[:-1]]) if not paired else start
     out = np.lib.format.open_memmap(args.data + '.midi_codes.npy', mode='w+', dtype=np.int16,
                                     shape=(int(length.sum()), model.hparams.n_q))
     for i in range(len(c)):
-        out[start[i]:start[i] + length[i]] = encode_piece(model, c.piece(i), int(length[i]), device)
+        out[start[i]:start[i] + length[i]] = encode_piece(model, c.piece(i), int(length[i]) * model.stride, device)
         if i % 50 == 0:
             print(f'{i}/{len(c)}', flush=True)
     out.flush()
@@ -592,6 +626,8 @@ def main():
     t.add_argument('--val_data', default=None, help='a separate corpus to validate on, e.g. data/maestro_validation')
     t.add_argument('--n_q', type=int, default=4, help='codebooks (EnCodec 32 kHz has 4)')
     t.add_argument('--n_codes', type=int, default=1024)
+    t.add_argument('--stride', type=int, default=1,
+                   help='20 ms roll frames per code frame (1, 2, 4, 8, 16); 4 = a code frame every 80 ms')
     t.add_argument('--dim', type=int, default=128, help='code vector size')
     t.add_argument('--d', type=int, default=512, help='encoder/decoder width')
     t.add_argument('--n_res', type=int, default=8)

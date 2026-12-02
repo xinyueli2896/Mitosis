@@ -18,6 +18,8 @@
 #                 Pass MAESTRO_ROOT= to be sure it is off.
 #   MAESTRO_SPLIT which MAESTRO split MAESTRO_ROOT adds (default train;
 #                 validation or test only for separate eval corpora)
+#   EXCLUDE_DIRS  space-separated folder names not to descend into (e.g. versions,
+#                 POP909's alternate arrangements of the same songs)
 #   PEDAL (1), MAX_FILES (all)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -26,5 +28,6 @@ CORPUS="${CORPUS:-time_corpus}"
 args=(--name "$CORPUS" --pedal "${PEDAL:-1}")
 [[ -n "${MIDI_DIRS:-}" ]] && args+=(--midi_dir $MIDI_DIRS)
 [[ -n "${MAESTRO_ROOT:-}" ]] && args+=(--maestro_root "$MAESTRO_ROOT" --maestro_split "${MAESTRO_SPLIT:-train}")
+[[ -n "${EXCLUDE_DIRS:-}" ]] && args+=(--exclude_dir $EXCLUDE_DIRS)
 [[ -n "${MAX_FILES:-}" ]] && args+=(--max_files "$MAX_FILES")
 python preprocess_time_grid.py prep "${args[@]}"

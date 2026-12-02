@@ -23,6 +23,8 @@
 #   MIX_DATA      a second training corpus mixed into every batch at MIX_FRAC
 #                 (default 0.15), e.g. maestro_train_midi next to aria_dedup
 #   N_Q (4) N_CODES (1024) DIM (128 code size) WIDTH (512) N_RES (8) N_ATTN (4)
+#   STRIDE (1)   time compression: one code frame per STRIDE x 20 ms (1/2/4/8/16;
+#                 must divide FRAMES; 4 = 80 ms, so a held note spans ~4x fewer codes)
 #   FRAMES (500 = 10 s per window) BATCH_SIZE (16 per GPU) LR (3e-4)
 #   MAX_STEPS (200000) VAL_EVERY (2000) WANDB (0) RUN_NAME
 #   CKPT          a checkpoint, or a run folder ckpt/<run>/ (eval, export:
@@ -46,7 +48,7 @@ case "$STAGE" in
 train)
     CORPUS="${CORPUS:-time_piano}"
     need "data/$CORPUS.notes.bin" "build it with scripts/prep_data.sh (or maestro.sh pack)"
-    args=(--data "data/$CORPUS" --n_q "${N_Q:-4}" --n_codes "${N_CODES:-1024}" --dim "${DIM:-128}"
+    args=(--data "data/$CORPUS" --n_q "${N_Q:-4}" --n_codes "${N_CODES:-1024}" --stride "${STRIDE:-1}" --dim "${DIM:-128}"
           --d "${WIDTH:-512}" --n_res "${N_RES:-8}" --n_attn "${N_ATTN:-4}" --frames "${FRAMES:-500}"
           --batch_size "${BATCH_SIZE:-16}" --lr "${LR:-3e-4}" --max_steps "${MAX_STEPS:-200000}"
           --val_every "${VAL_EVERY:-2000}" --stretch "${STRETCH:-0.1}" --wandb "${WANDB:-0}")

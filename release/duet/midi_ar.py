@@ -113,8 +113,8 @@ class MidiAR(L.LightningModule):
 
     @torch.no_grad()
     def codes(self, roll):
-        """Roll windows [B, 3, 88, T + 2C] -> codes of the middle T frames [B, T, K]."""
-        c = self.hparams.context
+        """Roll windows [B, 3, 88, T + 2C] -> codes of the middle T roll frames [B, T / stride, K]."""
+        c = self.hparams.context // self.codec.stride  # context is a whole number of code frames
         self.codec.eval()  # frozen: in train mode its EMA codebooks would update (Lightning re-enters train mode)
         return self.codec.encode(roll)[:, c:roll.shape[-1] - c]
 
@@ -319,16 +319,21 @@ class MidiCP(L.LightningModule):
 def train(args):
     n_gpus = max(torch.cuda.device_count(), 1)
     mix = (f'+{os.path.basename(args.mix_data)}{args.mix_frac:g}' if args.mix_data and args.mix_frac > 0 else '')
+    st = torch.load(args.codec, map_location='cpu', weights_only=False)['hyper_parameters'].get('stride', 1)
+    if args.frames % st:
+        raise SystemExit(f'--frames {args.frames} must be a multiple of the codec stride {st}')
+    args.context = -(-args.context // st) * st  # whole code frames on each side
     if args.arch == 'cp':
         model = MidiCP(args.codec, size=args.size, dropout=args.dropout, lr=args.lr, total_steps=args.max_steps,
-                       warmup=args.warmup, context=args.context, max_frames=max(2048, args.frames + 1))
+                       warmup=args.warmup, context=args.context, max_frames=max(2048, args.frames // st + 1))
         arch = f'cp{args.size}'
     else:
         model = MidiAR(args.codec, d=args.d, layers=args.layers, heads=args.heads, dropout=args.dropout, lr=args.lr,
                        total_steps=args.max_steps, warmup=args.warmup, context=args.context)
         arch = f'd{args.d}x{args.layers}'
     # the name holds no GPU count, so a resubmit on another number of GPUs still resumes
-    name = args.run_name or f'midi_ar_{os.path.basename(args.data)}{mix}_q{model.K}_{arch}'
+    name = args.run_name or (f'midi_ar_{os.path.basename(args.data)}{mix}_q{model.K}' + (f'_s{st}' if st > 1 else '')
+                             + f'_{arch}')
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     win = args.frames + 2 * args.context
     tr = RollDataset(args.data, win, args.batch_size, split='all' if args.val_data else 'train', stretch=args.stretch)
@@ -360,7 +365,8 @@ def train(args):
                         check_val_every_n_epoch=None, gradient_clip_val=1.0, logger=logger,
                         accumulate_grad_batches=args.accumulate,
                         num_sanity_val_steps=0 if resume else 1, strategy=strategy)
-    print(f'run {name}: {n_params / 1e6:.0f}M parameters, codec {args.codec} ({model.K} x {model.V} codes), '
+    print(f'run {name}: {n_params / 1e6:.0f}M parameters, codec {args.codec} ({model.K} x {model.V} codes '
+          f'per {CODEC_MS * st} ms), '
           f'{args.frames} frames ({args.frames * CODEC_MS / 1000:.0f} s) per window, '
           f'batch {args.batch_size} x {n_gpus} GPU x {args.accumulate}' + (f', resuming {resume}' if resume else ''),
           flush=True)
@@ -379,8 +385,9 @@ def sample(args):
     cls = MidiCP if 'size' in hp else MidiAR
     model = cls.load_from_checkpoint(args.ckpt, map_location='cpu', weights_only=False, **over).to(device).eval()
     os.makedirs(args.out, exist_ok=True)
-    n_frames = int(args.seconds * 1000 / CODEC_MS)
-    P = int(args.prompt_seconds * 1000 / CODEC_MS)
+    st = model.codec.stride  # roll frames (20 ms) per code frame
+    n_roll = int(args.seconds * 1000 / CODEC_MS) // st * st
+    P = int(args.prompt_seconds * 1000 / CODEC_MS) // st * st  # prompt, roll frames
     c = Corpus(args.data) if P else None
     rng = np.random.default_rng(args.seed)
     ids = rng.permutation(np.flatnonzero(c.length_ms >= (P + 100) * CODEC_MS))[:args.n] if P else range(args.n)
@@ -390,14 +397,14 @@ def sample(args):
         if P:
             notes = c.piece(i)
             roll = torch.from_numpy(notes_to_roll(notes, 0, P + ctx))[None].to(device)
-            prompt = model.codec.encode(roll)[:, :P]
+            prompt = model.codec.encode(roll)[:, :P // st]
             orig = [(int(a['onset_ms']) / 1000, (int(a['onset_ms']) + int(a['dur_ms'])) / 1000, int(a['pitch']),
                      int(a['velocity']), 0) for a in notes
-                    if a['program'] != 127 and a['onset_ms'] < n_frames * CODEC_MS]
+                    if a['program'] != 127 and a['onset_ms'] < n_roll * CODEC_MS]
             write_midi(orig, os.path.join(args.out, f'{n:02d}_piece{i}_orig.mid'))
         half = torch.bfloat16 if device == 'cuda' and torch.cuda.is_bf16_supported() else torch.float16
         with torch.autocast(device, dtype=half, enabled=device == 'cuda'):
-            codes = model.generate(n_frames, prompt, temperature=args.temperature, top_k=args.top_k)
+            codes = model.generate(n_roll // st, prompt, temperature=args.temperature, top_k=args.top_k)
         est = midi_rvq.decode_piece(model.codec, codes[0].cpu().numpy(), device, threshold=args.threshold,
                                     min_gap=args.min_gap, frame_threshold=args.frame_threshold)
         stem = os.path.join(args.out, f'{n:02d}' + (f'_piece{i}_cont{args.prompt_seconds:g}s' if P else '_uncond'))
