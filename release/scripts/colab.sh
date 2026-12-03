@@ -78,9 +78,26 @@ ar)
     echo "AR training in the background (pid $!), log $DRIVE/logs/ar.log"
     ;;
 status)
+    echo "training processes: $(pgrep -fc 'midi_(rvq|ar).py train' || true)"
     nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total --format=csv,noheader
-    for l in codec ar; do [[ -f "$DRIVE/logs/$l.log" ]] && { echo "== $l"; tail -c 600 "$DRIVE/logs/$l.log" | tr '\r' '\n' | tail -4; }; done
-    ls -la ckpt/*/ 2>/dev/null | tail -12
+    python - <<'PY'
+import glob, os, time
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+for f in sorted(glob.glob('tb_logs/*/version_*/events*') + glob.glob('logs_csv/*/version_*/metrics.csv')):
+    if f.endswith('.csv'):
+        print(f, open(f).read().strip().splitlines()[-1][:200]); continue
+    e = EventAccumulator(f, size_guidance={'scalars': 0}); e.Reload()
+    tags = e.Tags()['scalars']
+    if 'train_loss' not in tags: continue
+    s = e.Scalars('train_loss')
+    rate = (s[-1].step - s[0].step) / max(1, s[-1].wall_time - s[0].wall_time) * 3600
+    print(f'{f}: step {s[-1].step}, train_loss {s[-1].value:.3f}, {rate:.0f} steps/h, '
+          f'last log {time.time() - s[-1].wall_time:.0f} s ago')
+    for t in tags:
+        if t.startswith('val'): v = e.Scalars(t)[-1]; print(f'  {t} {v.value:.4f} @ step {v.step}')
+PY
+    for l in codec ar; do [[ -f "$DRIVE/logs/$l.log" ]] && { echo "== $l.log"; tr '\r' '\n' < "$DRIVE/logs/$l.log" | grep -v '^\s*$' | tail -3 | cut -c1-200; }; done
+    ls -la ckpt/*/ 2>/dev/null | tail -8
     ;;
 *) echo "unknown stage $STAGE" >&2; exit 1 ;;
 esac
