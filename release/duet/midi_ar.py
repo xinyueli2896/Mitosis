@@ -360,7 +360,7 @@ def train(args):
         strategy = DDPStrategy(timeout=datetime.timedelta(hours=2))
     gpu = torch.cuda.is_available()
     trainer = L.Trainer(devices=-1 if gpu else 1, accelerator='gpu' if gpu else 'cpu',
-                        precision='bf16-mixed' if gpu else 32, max_steps=args.max_steps, callbacks=[ckpt],
+                        precision=('bf16-mixed' if torch.cuda.get_device_capability()[0] >= 8 else '16-mixed') if gpu else 32, max_steps=args.max_steps, callbacks=[ckpt],
                         val_check_interval=args.val_every, limit_val_batches=args.val_batches,
                         check_val_every_n_epoch=None, gradient_clip_val=1.0, logger=logger,
                         accumulate_grad_batches=args.accumulate,

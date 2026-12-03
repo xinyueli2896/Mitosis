@@ -372,6 +372,22 @@ def corpus_stats(prefix, frame_codecs, max_polyphony, max_pieces=2000, seed=0):
     return out
 
 
+def subset_corpus(src, dst, pieces, seed=0):
+    """A random `pieces`-piece subset of corpus `src` written as corpus `dst` (same files, order kept)."""
+    c = Corpus(src)
+    ids = np.sort(np.random.default_rng(seed).permutation(len(c))[:pieces])
+    with open(src + '.txt') as f:
+        names = [line.rstrip('\n').split('\t', 2)[1:] for line in f]
+    z = np.load(src + '.pieces.npz')
+    items = ((names[i][0], names[i][1], (np.asarray(c.piece(i)), int(c.length_ms[i]), z['shift'][i],
+                                         bool(c.has_pedal[i]), int(c.n_velocities[i]))) for i in ids)
+    res = write_corpus(dst, items)
+    res['subset_of'], res['seed'] = os.path.basename(src), seed
+    with open(dst + '.json', 'w') as f:
+        json.dump(res, f, indent=1)
+    print(json.dumps(res, indent=1))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='stage', required=True)
@@ -386,6 +402,11 @@ def main():
     p.add_argument('--max_files', type=int, default=None)
     p.add_argument('--exclude_dir', nargs='*', default=[], help='folder names not to descend into, e.g. versions')
     p.add_argument('--jobs', type=int, default=-1)
+    u = sub.add_parser('subset', help='data/<name> -> a random N-piece corpus data/<out>')
+    u.add_argument('--name', required=True)
+    u.add_argument('--out', required=True)
+    u.add_argument('--pieces', type=int, required=True)
+    u.add_argument('--seed', type=int, default=0)
     s = sub.add_parser('stats', help='frame fill and polyphony overflow per frame size')
     s.add_argument('--name', required=True)
     s.add_argument('--frame_codec', type=int, nargs='+', default=[1, 3, 6, 12])
@@ -398,6 +419,8 @@ def main():
         build_corpus(args.name, args.midi_dir, args.maestro_root, bool(args.pedal), args.max_minutes,
                      args.max_files, args.jobs, maestro_split=args.maestro_split,
                      exclude_dirs=tuple(args.exclude_dir))
+    elif args.stage == 'subset':
+        subset_corpus(f'data/{args.name}', f'data/{args.out}', args.pieces, args.seed)
     else:
         res = corpus_stats(f'data/{args.name}', args.frame_codec, args.max_polyphony, args.max_pieces)
         with open(f'data/{args.name}.stats_cp{args.max_polyphony}.json', 'w') as f:
