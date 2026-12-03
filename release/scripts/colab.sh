@@ -7,6 +7,10 @@
 #   bash scripts/colab.sh codec    # stride-4 codec, in the background
 #   bash scripts/colab.sh ar       # cp-layout AR on the best codec, in the background
 #   bash scripts/colab.sh status   # GPU, last log lines, checkpoints
+#   bash scripts/colab.sh watch    # block while training runs, status every WATCH_MIN (10)
+#                                  # minutes: Colab kills a runtime with no running cell
+#                                  # as idle, so keep this cell running
+#   bash scripts/colab.sh resume codec|ar   # data + that stage + watch, for a fresh runtime
 #
 # Checkpoints, logs and built corpora live in $DRIVE (default
 # MyDrive/sym2aud), so a new runtime picks up where the last one stopped:
@@ -22,6 +26,7 @@
 #   CODEC_STEPS (120000), CODEC_BATCH (32), AR_FRAMES (3000), AR_BATCH (8),
 #   WANDB (0), CODEC_RUN (rvq_aria_pop909_q8_s4)
 set -euo pipefail
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/colab.sh"
 cd "$(dirname "${BASH_SOURCE[0]}")/../duet"
 STAGE="${1:?usage: colab.sh data|codec|ar|status}"
 DRIVE="${DRIVE:-/content/drive/MyDrive/sym2aud}"
@@ -98,6 +103,18 @@ for f in sorted(glob.glob('tb_logs/*/version_*/events*') + glob.glob('logs_csv/*
 PY
     for l in codec ar; do [[ -f "$DRIVE/logs/$l.log" ]] && { echo "== $l.log"; tr '\r' '\n' < "$DRIVE/logs/$l.log" | grep -v '^\s*$' | tail -3 | cut -c1-200; }; done
     ls -la ckpt/*/ 2>/dev/null | tail -8
+    ;;
+watch)
+    sleep 60
+    while pgrep -f 'midi_(rvq|ar).py train' >/dev/null; do
+        date -u +%H:%M; bash "$SELF" status 2>&1 | grep -E 'tb_logs|val_note_f1|val_loss|training processes' | cut -c1-160
+        sleep $(( ${WATCH_MIN:-10} * 60 ))
+    done
+    echo "no training process left"; bash "$SELF" status 2>&1 | tail -15
+    ;;
+resume)
+    S="${2:?usage: colab.sh resume codec|ar}"
+    bash "$SELF" data && bash "$SELF" "$S" && bash "$SELF" watch
     ;;
 *) echo "unknown stage $STAGE" >&2; exit 1 ;;
 esac
