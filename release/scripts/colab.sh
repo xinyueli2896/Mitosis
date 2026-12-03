@@ -27,7 +27,17 @@
 #   from the public c0smic1atte/midi-codec-ar repo.
 # Knobs: DRIVE, ARIA_FILES, MIX_FRAC (0.2), STRIDE (4), N_Q (8),
 #   CODEC_STEPS (120000), CODEC_BATCH (32), AR_FRAMES (3000), AR_BATCH (8),
-#   WANDB (0), CODEC_RUN (rvq_aria_pop909_q8_s4)
+#   WANDB (0), CODEC_RUN (rvq_aria_pop909_q8_s4), AR_RUN (ar_cp1_<CODEC_RUN minus rvq_>),
+#   AR_MIRROR (0: AR checkpoints stay on the runtime's disk only; 1: copy last.ckpt to
+#   $DRIVE/ckpt_ar/<run> every MIRROR_MIN (60) minutes while watching, ~1.5 GB, so a new
+#   runtime resumes from it)
+#
+# Codec checkpoints live on Drive (ckpt/<codec run> links to $DRIVE/ckpt/<run>); AR
+# checkpoints (~1.5 GB each with optimizer state) are written to the local disk.
+#
+# 16-codebook codec (same stride, twice the bits per frame), then the AR on it:
+#   CODEC_RUN=rvq_aria_pop909_q16_s4 N_Q=16 bash scripts/colab.sh resume codec
+#   CODEC_RUN=rvq_aria_pop909_q16_s4 bash scripts/colab.sh resume ar
 set -euo pipefail
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/colab.sh"
 cd "$(dirname "${BASH_SOURCE[0]}")/../duet"
@@ -35,10 +45,19 @@ STAGE="${1:?usage: colab.sh data|codec|ar|status}"
 DRIVE="${DRIVE:-/content/drive/MyDrive/sym2aud}"
 [[ -d /content/drive/MyDrive ]] || { echo "mount Google Drive first (drive.mount('/content/drive'))" >&2; exit 1; }
 mkdir -p "$DRIVE"/{ckpt,data,logs} data
-# checkpoints and logs straight to Drive
-[[ -e ckpt ]] || ln -s "$DRIVE/ckpt" ckpt
+# logs straight to Drive; ckpt/ is local, with each codec run linked to its Drive folder
+[[ -L ckpt ]] && rm ckpt
+mkdir -p ckpt "$DRIVE/ckpt_ar"
+for d in "$DRIVE"/ckpt/*/; do [[ -d "$d" && ! -e "ckpt/$(basename "$d")" ]] && ln -s "${d%/}" "ckpt/$(basename "$d")"; done
 for d in tb_logs logs_csv; do [[ -e $d ]] || ln -s "$DRIVE/logs" $d; done
 CODEC_RUN="${CODEC_RUN:-rvq_aria_pop909_q8_s4}"
+AR_RUN="${AR_RUN:-ar_cp1_${CODEC_RUN#rvq_}}"
+mirror_ar() {  # last.ckpt of the AR run -> Drive, if newer (via a temp name, so a cut copy never replaces a good one)
+    local src="ckpt/$AR_RUN/last.ckpt" dst="$DRIVE/ckpt_ar/$AR_RUN/last.ckpt"
+    [[ "${AR_MIRROR:-0}" == 1 && -f "$src" ]] || return 0
+    [[ -f "$dst" && ! "$src" -nt "$dst" ]] && return 0
+    mkdir -p "$(dirname "$dst")" && cp "$src" "$dst.tmp" && mv "$dst.tmp" "$dst" && echo "mirrored $src to Drive"
+}
 export PYTHONPATH="$PWD/transformers_roformer_moe/src:$PWD"
 
 best_codec() {  # the saved codec checkpoint with the lowest val_loss (read from the TensorBoard logs)
@@ -89,6 +108,7 @@ data)
     df -h "$DRIVE" | tail -1
     ;;
 codec)
+    mkdir -p "$DRIVE/ckpt/$CODEC_RUN"; [[ -e "ckpt/$CODEC_RUN" ]] || ln -s "$DRIVE/ckpt/$CODEC_RUN" "ckpt/$CODEC_RUN"
     nohup python midi_rvq.py train --data data/aria_colab --mix_data data/pop909_midi --mix_frac "${MIX_FRAC:-0.2}" \
         --val_data data/maestro_val_midi --stride "${STRIDE:-4}" --n_q "${N_Q:-8}" --max_steps "${CODEC_STEPS:-120000}" \
         --batch_size "${CODEC_BATCH:-32}" --workers 6 --wandb "${WANDB:-0}" --run_name "$CODEC_RUN" \
@@ -98,7 +118,11 @@ codec)
 ar)
     C=$(best_codec)
     echo "codec $C"
-    nohup python midi_ar.py train --codec "$C" --arch cp --size 1 --lr 1e-4 --data data/aria_colab \
+    mkdir -p "ckpt/$AR_RUN"
+    if [[ ! -f "ckpt/$AR_RUN/last.ckpt" && -f "$DRIVE/ckpt_ar/$AR_RUN/last.ckpt" ]]; then
+        echo "restoring $AR_RUN/last.ckpt from Drive"; cp "$DRIVE/ckpt_ar/$AR_RUN/last.ckpt" "ckpt/$AR_RUN/"
+    fi
+    nohup python midi_ar.py train --run_name "$AR_RUN" --codec "$C" --arch cp --size 1 --lr 1e-4 --data data/aria_colab \
         --mix_data data/pop909_midi --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
         --batch_size "${AR_BATCH:-8}" --workers 6 --wandb "${WANDB:-0}" \
         >> "$DRIVE/logs/ar.log" 2>&1 &
@@ -147,11 +171,13 @@ listen)
     echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -40
     ;;
 watch)
-    sleep 60
+    sleep 60; last_mirror=$(date +%s)
     while pgrep -f 'midi_(rvq|ar).py train' >/dev/null; do
+        if (( $(date +%s) - last_mirror >= ${MIRROR_MIN:-60} * 60 )); then mirror_ar || true; last_mirror=$(date +%s); fi
         date -u +%H:%M; bash "$SELF" status 2>&1 | grep -E 'tb_logs|val_note_f1|val_loss|training processes' | cut -c1-160
         sleep $(( ${WATCH_MIN:-10} * 60 ))
     done
+    mirror_ar || true
     echo "no training process left"; bash "$SELF" status 2>&1 | tail -15
     ;;
 resume)
