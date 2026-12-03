@@ -41,6 +41,25 @@ for d in tb_logs logs_csv; do [[ -e $d ]] || ln -s "$DRIVE/logs" $d; done
 CODEC_RUN="${CODEC_RUN:-rvq_aria_pop909_q8_s4}"
 export PYTHONPATH="$PWD/transformers_roformer_moe/src:$PWD"
 
+best_codec() {  # the saved codec checkpoint with the lowest val_loss (read from the TensorBoard logs)
+    python - "ckpt/$CODEC_RUN" "tb_logs/$CODEC_RUN" <<'PY'
+import glob, re, sys, torch
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+vl = {}
+for f in sorted(glob.glob(sys.argv[2] + '/version_*/events*')):
+    e = EventAccumulator(f, size_guidance={'scalars': 0}); e.Reload()
+    if 'val_loss' in e.Tags()['scalars']:
+        vl.update({x.step + 1: x.value for x in e.Scalars('val_loss')})  # val at step N-1 belongs to ckpt step=N
+rows = []
+for c in glob.glob(sys.argv[1] + '/*.ckpt'):
+    m = re.search(r'step=(\d+)', c)
+    step = int(m.group(1)) if m else torch.load(c, map_location='cpu', weights_only=False)['global_step']
+    if step in vl: rows.append((vl[step], step, c))
+for v, step, c in sorted(rows):
+    print(f'  val_loss {v:.4f}  step {step}  {c}', file=sys.stderr)
+print(min(rows)[2])
+PY
+}
 restore() {  # restore <corpus>: Drive -> local; returns 1 if Drive has none
     [[ -f "$DRIVE/data/$1.notes.bin" ]] || return 1
     [[ -f "data/$1.notes.bin" ]] || cp "$DRIVE/data/$1".* data/
@@ -77,7 +96,7 @@ codec)
     echo "codec training in the background (pid $!), log $DRIVE/logs/codec.log"
     ;;
 ar)
-    C=$(ls ckpt/$CODEC_RUN/*val_note_f1=*.ckpt | sed 's/.*val_note_f1=\([0-9.]*\)\.ckpt$/\1 &/' | sort -g | tail -1 | cut -d' ' -f2-)
+    C=$(best_codec)
     echo "codec $C"
     nohup python midi_ar.py train --codec "$C" --arch cp --size 1 --lr 1e-4 --data data/aria_colab \
         --mix_data data/pop909_midi --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
@@ -108,7 +127,7 @@ PY
     ls -la ckpt/*/ 2>/dev/null | tail -8
     ;;
 listen)
-    C=$(ls ckpt/$CODEC_RUN/*val_note_f1=*.ckpt | sed 's/.*val_note_f1=\([0-9.]*\)\.ckpt$/\1 &/' | sort -g | tail -1 | cut -d' ' -f2-)
+    C=$(best_codec)
     echo "codec $C"
     python midi_rvq.py eval --ckpt "$C" --data data/maestro_val_midi --max_pieces "${EVAL_PIECES:-30}" \
         --thresholds 0.5 0.6 0.7 0.8 0.9 --min_gaps 0 2 | grep -v -E 'I0000|WARNING|TensorFlow|AVX'
