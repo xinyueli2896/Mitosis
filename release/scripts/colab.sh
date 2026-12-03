@@ -10,6 +10,9 @@
 #   bash scripts/colab.sh watch    # block while training runs, status every WATCH_MIN (10)
 #                                  # minutes: Colab kills a runtime with no running cell
 #                                  # as idle, so keep this cell running
+#   bash scripts/colab.sh listen   # best codec ckpt: threshold sweep on MAESTRO val, then
+#                                  # N_LISTEN (4) pieces x LISTEN_SECONDS (30) of each corpus,
+#                                  # original and reconstruction as MIDI + mp3 in $DRIVE/listen
 #   bash scripts/colab.sh resume codec|ar   # data + that stage + watch, for a fresh runtime
 #
 # Checkpoints, logs and built corpora live in $DRIVE (default
@@ -103,6 +106,26 @@ for f in sorted(glob.glob('tb_logs/*/version_*/events*') + glob.glob('logs_csv/*
 PY
     for l in codec ar; do [[ -f "$DRIVE/logs/$l.log" ]] && { echo "== $l.log"; tr '\r' '\n' < "$DRIVE/logs/$l.log" | grep -v '^\s*$' | tail -3 | cut -c1-200; }; done
     ls -la ckpt/*/ 2>/dev/null | tail -8
+    ;;
+listen)
+    C=$(ls ckpt/$CODEC_RUN/*val_note_f1=*.ckpt | sed 's/.*val_note_f1=\([0-9.]*\)\.ckpt$/\1 &/' | sort -g | tail -1 | cut -d' ' -f2-)
+    echo "codec $C"
+    python midi_rvq.py eval --ckpt "$C" --data data/maestro_val_midi --max_pieces "${EVAL_PIECES:-30}" \
+        --thresholds 0.5 0.6 0.7 0.8 0.9 --min_gaps 0 2 | grep -v -E 'I0000|WARNING|TensorFlow|AVX'
+    read TH GAP < <(python -c "import json,glob;d=json.load(open(sorted(glob.glob('${C%.ckpt}.eval_maestro_val_midi.json'))[-1]));print(d['threshold'],d['min_gap'])")
+    echo "read-out: threshold $TH, min_gap $GAP"
+    command -v fluidsynth >/dev/null || { apt-get -qq update && apt-get -qq install -y fluidsynth fluid-soundfont-gm >/dev/null; }
+    OUT="$DRIVE/listen/$CODEC_RUN"
+    for c in maestro_val_midi pop909_midi aria_colab; do
+        python midi_rvq.py listen --ckpt "$C" --data data/$c --out "$OUT/$c" --n "${N_LISTEN:-4}" \
+            --seconds "${LISTEN_SECONDS:-30}" --threshold "$TH" --min_gap "$GAP" | grep -E 'note F1'
+    done
+    for m in "$OUT"/*/*.mid; do
+        [[ -f "${m%.mid}.mp3" ]] && continue
+        fluidsynth -ni -q -g 0.8 -r 44100 -F /tmp/x.wav /usr/share/sounds/sf2/FluidR3_GM.sf2 "$m" >/dev/null 2>&1 \
+            && ffmpeg -loglevel error -y -i /tmp/x.wav -b:a 192k "${m%.mid}.mp3"
+    done
+    echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -40
     ;;
 watch)
     sleep 60
