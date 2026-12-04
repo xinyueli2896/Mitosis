@@ -13,7 +13,7 @@
 #   bash scripts/colab.sh listen   # best codec ckpt: threshold sweep on MAESTRO val, then
 #                                  # N_LISTEN (4) pieces x LISTEN_SECONDS (30) of each corpus,
 #                                  # original and reconstruction as MIDI + mp3 in $DRIVE/listen
-#   bash scripts/colab.sh codec_diag  # error breakdown of the AR's pinned codec (codec_diag.py)
+#   bash scripts/colab.sh codec_diag  # error breakdown of a codec (codec_diag.py); DIAG_DEPTHS="8 16" per depth
 #   bash scripts/colab.sh resume codec|ar   # data + that stage + watch, for a fresh runtime
 #
 # Checkpoints, logs and built corpora live in $DRIVE (default
@@ -231,12 +231,19 @@ ar_listen)  # AR samples: continuations of held-out pieces (prompt AR_PROMPT s, 
     done
     echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -60
     ;;
-codec_diag)  # where the pinned AR codec loses notes: MAESTRO val + Aria val error breakdown, json in $DRIVE/listen/$CODEC_RUN
-    C=$(cat "$DRIVE/ckpt_ar/$AR_RUN/codec.txt")
+codec_diag)  # where a codec loses notes: MAESTRO val + Aria val error breakdown, json in $DRIVE/listen/$CODEC_RUN
+    # codec: the AR run's pinned one if it has one, else the best of CODEC_RUN (threshold-swept first);
+    # DIAG_DEPTHS="8 12 16" decodes only that many leading codebooks (quantizer-dropout codecs)
+    if [[ -f "$DRIVE/ckpt_ar/$AR_RUN/codec.txt" ]]; then C=$(cat "$DRIVE/ckpt_ar/$AR_RUN/codec.txt"); else C=$(best_codec); fi
+    echo "codec $C"
+    compgen -G "${C%.ckpt}.eval_$MAE.json" >/dev/null || python midi_rvq.py eval --ckpt "$C" --data data/$MAE \
+        --max_pieces "${EVAL_PIECES:-30}" | grep -v -E 'I0000|WARNING|TensorFlow|AVX|^piece'
     mkdir -p "$DRIVE/listen/$CODEC_RUN"
-    for spec in $MAE:all $ARIA:val; do
-        python codec_diag.py --ckpt "$C" --data "data/${spec%%:*}" --split "${spec##*:}" --pieces "${DIAG_PIECES:-30}" \
-            --out "$DRIVE/listen/$CODEC_RUN/diag_${spec%%:*}_${spec##*:}.json" 2>&1 | grep -v Warning
+    for depth in ${DIAG_DEPTHS:-0}; do
+        for spec in $MAE:all $ARIA:val; do
+            python codec_diag.py --ckpt "$C" --data "data/${spec%%:*}" --split "${spec##*:}" --pieces "${DIAG_PIECES:-30}" \
+                --depth "$depth" --out "$DRIVE/listen/$CODEC_RUN/diag_${spec%%:*}_${spec##*:}_q${depth}.json" 2>&1 | grep -v Warning
+        done
     done
     ;;
 mirror)  # mirror loop on its own (e.g. from the Colab terminal, next to a watch cell already running)
