@@ -61,7 +61,10 @@ mirror_ar() {  # sync the AR run's checkpoints to Drive (via a temp name, so a c
         [[ -f "$dst/${f##*/}" && ! "$f" -nt "$dst/${f##*/}" ]] && continue
         cp "$f" "$dst/${f##*/}.tmp" && mv "$dst/${f##*/}.tmp" "$dst/${f##*/}" && echo "mirrored $f to Drive"
     done
-    for f in "$dst"/*.ckpt; do  # top-k checkpoints the trainer has since dropped
+    # top-k checkpoints the trainer has since dropped; only once this runtime has written its own step=
+    # checkpoints, so a fresh runtime (which restored just last.ckpt) never wipes the Drive copies
+    compgen -G "ckpt/$AR_RUN/*step=*.ckpt" >/dev/null || return 0
+    for f in "$dst"/*step=*.ckpt; do
         [[ -f "$f" && ! -e "ckpt/$AR_RUN/${f##*/}" ]] && rm -f "$f" && echo "dropped ${f##*/} from Drive"
     done
     return 0
