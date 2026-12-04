@@ -26,7 +26,7 @@
 #   (versions/ skipped) as pop909_midi; MAESTRO validation (maestro_val_midi)
 #   from the public c0smic1atte/midi-codec-ar repo.
 # Knobs: DRIVE, ARIA_FILES, MIX_FRAC (0.2), STRIDE (4), N_Q (8),
-#   CODEC_STEPS (120000), CODEC_BATCH (32), AR_FRAMES (3000), AR_BATCH (8),
+#   CODEC_STEPS (120000), CODEC_BATCH (32), AR_FRAMES (3000), AR_BATCH (8), AR_STEPS (60000; ~20 h on an L4),
 #   WANDB (0), CODEC_RUN (rvq_aria_pop909_q8_s4), AR_RUN (ar_cp1_<CODEC_RUN minus rvq_>),
 #   AR_MIRROR (1: while watching, sync the AR run's checkpoints (last + top-3 by val_loss,
 #   ~1.5 GB each) to $DRIVE/ckpt_ar/<run> every MIRROR_MIN (60) minutes, so a new runtime
@@ -132,7 +132,7 @@ ar)
     fi
     nohup python midi_ar.py train --run_name "$AR_RUN" --codec "$C" --arch cp --size 1 --lr 1e-4 --data data/aria_colab \
         --mix_data data/pop909_midi --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
-        --batch_size "${AR_BATCH:-8}" --workers 6 --wandb "${WANDB:-0}" \
+        --batch_size "${AR_BATCH:-8}" --max_steps "${AR_STEPS:-60000}" --workers 6 --wandb "${WANDB:-0}" \
         >> "$DRIVE/logs/ar.log" 2>&1 &
     echo "AR training in the background (pid $!), log $DRIVE/logs/ar.log"
     ;;
