@@ -198,6 +198,24 @@ def _future_mask(n, device, dtype):
     return torch.triu(torch.full((n, n), float('-inf'), device=device), 1).to(dtype)
 
 
+
+def _kv_cache():
+    """A fresh KV cache for incremental decoding. transformers >= 5: the encoder takes a Cache that the caller owns
+    (updated in place, returned only when passed in); 4.x: None, and each call returns the new tuple cache."""
+    import transformers
+    if int(transformers.__version__.split('.')[0]) >= 5:
+        from transformers import DynamicCache
+        return DynamicCache()
+    return None
+
+
+def _cached(module, x, mask, past):
+    """One incremental step of a RoFormerEncoder: (hidden states, cache to pass next time), on 4.x and 5.x."""
+    import transformers
+    kw = {'cache' if int(transformers.__version__.split('.')[0]) >= 5 else 'past_key_values': past}
+    out = module(x, attention_mask=mask, use_cache=True, return_dict=False, **kw)
+    return out[0], (out[1] if len(out) > 1 else past)
+
 class MidiCP(L.LightningModule):
     """The cp transformer's layout (cp_transformer.py) over codec frames.
 
@@ -291,19 +309,19 @@ class MidiCP(L.LightningModule):
         h = self.global_sos.view(1, 1, -1).expand(B, 1, -1)
         if out:
             h = torch.cat([h, self.global_inputs(self.tokens(torch.stack(out, 1)))[0].to(h.dtype)], 1)
-        past, nxt = None, h
+        past, nxt = _kv_cache(), h
         for t in range(len(out), n_frames):
-            mask = _future_mask(nxt.shape[1], dev, nxt.dtype) if past is None else None
-            g, past = self.model(nxt, attention_mask=mask, past_key_values=past, use_cache=True, return_dict=False)
+            mask = _future_mask(nxt.shape[1], dev, nxt.dtype) if t == len(out) and nxt.shape[1] > 1 else None
+            g, past = _cached(self.model, nxt, mask, past)
             codes = self.sample_frame(g[:, -1], temperature, top_k)  # [B, K]
             out.append(codes)
             nxt = self.global_inputs(self.tokens(codes[:, None]))[0].to(g.dtype)
         return torch.stack(out, 1)
 
     def sample_frame(self, g, temperature, top_k):
-        B, codes, past, x = g.shape[0], [], None, g[:, None]
+        B, codes, past, x = g.shape[0], [], _kv_cache(), g[:, None]
         for k in range(self.K):
-            o, past = self.local_decoder(x, past_key_values=past, use_cache=True, return_dict=False)
+            o, past = _cached(self.local_decoder, x, None, past)
             logits = self.final_decoder(o[:, -1])[:, k * self.V:(k + 1) * self.V].float() / max(temperature, 1e-5)
             if top_k:
                 kth = logits.topk(min(top_k, self.V), -1).values[..., -1:]
