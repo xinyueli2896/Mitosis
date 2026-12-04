@@ -326,15 +326,26 @@ class EMACodebook(nn.Module):
 
 
 class ResidualVQ(nn.Module):
-    def __init__(self, n_q, n_codes, dim):
+    """Residual VQ. With q_dropout > 0, that share of training batches quantizes with only the first
+    n ~ U[min_q, n_q] codebooks (EnCodec's quantizer dropout), so any prefix of the codes decodes."""
+
+    def __init__(self, n_q, n_codes, dim, q_dropout=0.0, min_q=None):
         super().__init__()
         self.layers = nn.ModuleList([EMACodebook(n_codes, dim) for _ in range(n_q)])
+        self.q_dropout, self.min_q = q_dropout, min_q or n_q
 
     def forward(self, z):
-        """z [B, D, T] -> quantized [B, D, T], codes [B, T, n_q], commitment loss."""
+        """z [B, D, T] -> quantized [B, D, T], codes [B, T, n used], commitment loss."""
         x = z.transpose(1, 2).reshape(-1, z.shape[1]).float()
         res, out, codes = x, torch.zeros_like(x), []
-        for layer in self.layers:
+        layers = self.layers
+        if self.training and self.q_dropout > 0:
+            # every DDP rank must run the same layers (each all-reduces its EMA stats), so the draw is
+            # seeded by a call counter that advances identically on all ranks
+            g = self._gen()
+            if torch.rand(1, generator=g).item() < self.q_dropout:
+                layers = self.layers[:int(torch.randint(self.min_q, len(self.layers) + 1, (1,), generator=g).item())]
+        for layer in layers:
             q, idx = layer(res)
             out = out + q
             res = res - q.detach()
@@ -343,20 +354,24 @@ class ResidualVQ(nn.Module):
         B, D, T = z.shape
         return out.view(B, T, D).transpose(1, 2).to(z.dtype), torch.stack(codes, -1).view(B, T, -1), commit
 
+    def _gen(self):
+        self._step = getattr(self, '_step', 0) + 1
+        return torch.Generator().manual_seed(self._step)
+
     def decode_codes(self, codes):
-        """codes [B, T, n_q] -> [B, D, T]."""
-        q = sum(layer.embed[codes[..., i]] for i, layer in enumerate(self.layers))
+        """codes [B, T, n] -> [B, D, T]; n <= n_q (a prefix of the codebooks, e.g. after quantizer dropout)."""
+        q = sum(self.layers[i].embed[codes[..., i]] for i in range(codes.shape[-1]))
         return q.transpose(1, 2)
 
 
 class MidiRVQ(L.LightningModule):
     def __init__(self, n_q=4, n_codes=1024, dim=128, d=512, n_res=8, n_attn=4, lr=3e-4, total_steps=200000,
-                 onset_pos_weight=10.0, commit_weight=0.25, stride=1):
+                 onset_pos_weight=10.0, commit_weight=0.25, stride=1, q_dropout=0.0, min_q=None):
         super().__init__()
         self.save_hyperparameters()
         self.stride = stride  # roll frames per code frame (1: a code frame every 20 ms)
         self.enc = Stack(3 * N_KEYS, dim, d, n_res, n_attn, down=stride)
-        self.rvq = ResidualVQ(n_q, n_codes, dim)
+        self.rvq = ResidualVQ(n_q, n_codes, dim, q_dropout, min_q)
         self.dec = Stack(dim, N_KEYS * (2 + N_VEL), d, n_res, n_attn, up=stride)
 
     def encode(self, roll):
@@ -410,6 +425,13 @@ class MidiRVQ(L.LightningModule):
         self.log('val_note_velocity_f1', float(f[:, 2].mean()), sync_dist=True)
         for q in range(codes.shape[-1]):
             self.log(f'val_codes_used_q{q}', float(codes[..., q].unique().numel()), sync_dist=True)
+        if self.hparams.get('q_dropout', 0) > 0:  # the shallowest prefix the codec was trained to decode
+            n = self.rvq.min_q
+            o, fr2, v2 = self.decode(codes[..., :n])
+            o, fr2, v2 = o.float().cpu().numpy(), fr2.float().cpu().numpy(), v2.cpu().numpy()
+            f2 = [note_f1(roll_to_note_list(roll[b].float().cpu().numpy()), outputs_to_notes(o[b], fr2[b], v2[b]))[2]
+                  for b in range(len(roll))]
+            self.log(f'val_note_f1_q{n}', float(np.mean(f2)), sync_dist=True)
         return loss
 
     def configure_optimizers(self):
@@ -479,8 +501,10 @@ def train(args):
     st = f'_s{args.stride}' if args.stride > 1 else ''
     name = args.run_name or (f'midi_rvq_{os.path.basename(args.data)}{mix}_q{args.n_q}x{args.n_codes}_d{args.d}{st}'
                              f'_batch{args.batch_size * n_gpus}')
+    args.min_q = args.min_q or max(1, args.n_q // 2)
     model = MidiRVQ(n_q=args.n_q, n_codes=args.n_codes, dim=args.dim, d=args.d, n_res=args.n_res, n_attn=args.n_attn,
-                    lr=args.lr, total_steps=args.max_steps, stride=args.stride)
+                    lr=args.lr, total_steps=args.max_steps, stride=args.stride, q_dropout=args.q_dropout,
+                    min_q=args.min_q)
     # with a separate validation corpus the main corpus needs no held-out pieces
     tr = RollDataset(args.data, args.frames, args.batch_size, split='all' if args.val_data else 'train',
                      stretch=args.stretch)
@@ -628,6 +652,9 @@ def main():
     t.add_argument('--n_codes', type=int, default=1024)
     t.add_argument('--stride', type=int, default=1,
                    help='20 ms roll frames per code frame (1, 2, 4, 8, 16); 4 = a code frame every 80 ms')
+    t.add_argument('--q_dropout', type=float, default=0.0,
+                   help="share of training batches that use only the first U[min_q, n_q] codebooks (EnCodec's quantizer dropout)")
+    t.add_argument('--min_q', type=int, default=None, help='fewest codebooks under --q_dropout (default n_q / 2)')
     t.add_argument('--dim', type=int, default=128, help='code vector size')
     t.add_argument('--d', type=int, default=512, help='encoder/decoder width')
     t.add_argument('--n_res', type=int, default=8)

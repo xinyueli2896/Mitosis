@@ -37,9 +37,10 @@
 # Codec checkpoints live on Drive (ckpt/<codec run> links to $DRIVE/ckpt/<run>); AR
 # checkpoints (~1.5 GB each with optimizer state) are written to the local disk.
 #
-# 16-codebook codec (same stride, twice the bits per frame), then the AR on it:
-#   CODEC_RUN=rvq_aria_pop909_q16_s4 N_Q=16 bash scripts/colab.sh resume codec
-#   CODEC_RUN=rvq_aria_pop909_q16_s4 bash scripts/colab.sh resume ar
+# 16-codebook codec with quantizer dropout (half the batches use only the first 8..16 codebooks,
+# so every prefix decodes; pick the depth from codec_diag.py --depth), then the AR on it:
+#   CODEC_RUN=rvq_aria_pop909_q16d_s4 N_Q=16 Q_DROPOUT=0.5 bash scripts/colab.sh resume codec
+#   CODEC_RUN=rvq_aria_pop909_q16d_s4 bash scripts/colab.sh resume ar
 set -euo pipefail
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/colab.sh"
 cd "$(dirname "${BASH_SOURCE[0]}")/../duet"
@@ -124,7 +125,7 @@ data)
 codec)
     mkdir -p "$DRIVE/ckpt/$CODEC_RUN"; [[ -e "ckpt/$CODEC_RUN" ]] || ln -s "$DRIVE/ckpt/$CODEC_RUN" "ckpt/$CODEC_RUN"
     nohup python midi_rvq.py train --data data/aria_colab --mix_data data/pop909_midi --mix_frac "${MIX_FRAC:-0.2}" \
-        --val_data data/maestro_val_midi --stride "${STRIDE:-4}" --n_q "${N_Q:-8}" --max_steps "${CODEC_STEPS:-120000}" \
+        --val_data data/maestro_val_midi --stride "${STRIDE:-4}" --n_q "${N_Q:-8}" --q_dropout "${Q_DROPOUT:-0}" --max_steps "${CODEC_STEPS:-120000}" \
         --batch_size "${CODEC_BATCH:-32}" --workers 6 --wandb "${WANDB:-0}" --run_name "$CODEC_RUN" \
         >> "$DRIVE/logs/codec.log" 2>&1 &
     echo "codec training in the background (pid $!), log $DRIVE/logs/codec.log"

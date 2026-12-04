@@ -112,6 +112,7 @@ def main():
     ap.add_argument('--threshold', type=float, default=None, help='default: from the eval json, else 0.5')
     ap.add_argument('--min_gap', type=int, default=None)
     ap.add_argument('--out', default=None)
+    ap.add_argument('--depth', type=int, default=0, help='decode only the first N codebooks (0: all)')
     ap.add_argument('--sweep', type=int, default=1, help='also sweep a peak-picking readout (keeps probs in RAM)')
     a = ap.parse_args()
     ev = a.ckpt.rsplit('.', 1)[0] + '.eval_maestro_val_midi.json'
@@ -140,6 +141,8 @@ def main():
         roll = notes_to_roll(c.piece(i), 0, n_frames)
         ref = roll_to_note_list(roll)
         codes = encode_piece(model, c.piece(i), n_frames, device)
+        if a.depth:
+            codes = codes[:, :a.depth]
         on_p, fr_p, vel = decode_probs(model, codes, device)
         est = outputs_to_notes(on_p, fr_p, vel, th, gap)
         m = match(ref, est)
@@ -197,7 +200,7 @@ def main():
 
     P, R = tot['tp'] / tot['est'], tot['tp'] / tot['ref']
     nm = tot['ref'] - tot['tp']
-    res = {'ckpt': a.ckpt, 'data': a.data, 'split': a.split, 'pieces': len(ids), 'threshold': th, 'min_gap': gap,
+    res = {'ckpt': a.ckpt, 'data': a.data, 'split': a.split, 'depth': a.depth or model.hparams.n_q, 'pieces': len(ids), 'threshold': th, 'min_gap': gap,
            'precision': round(P, 4), 'recall': round(R, 4), 'f1': round(2 * P * R / (P + R), 4),
            'f1_offset': round(2 * (tpo / tot['est']) * (tpo / tot['ref']) / max(1e-9, tpo / tot['est'] + tpo / tot['ref']), 4),
            'ref_notes': tot['ref'], 'missed': nm, 'spurious': tot['est'] - tot['tp'],
