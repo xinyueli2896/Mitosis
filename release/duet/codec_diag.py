@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 import numpy as np
 import torch
 
-from midi_rvq import decode_probs, encode_piece, load, notes_to_roll, outputs_to_notes, roll_to_note_list
+from midi_rvq import decode_probs, encode_piece, load, notes_to_roll, piece_roller, roll_to_note_list
 from preprocess_time_grid import CODEC_MS, Corpus
 
 ONSET_TOL = 2  # frames (40 ms), as note_f1
@@ -115,8 +115,9 @@ def main():
     ap.add_argument('--depth', type=int, default=0, help='decode only the first N codebooks (0: all)')
     ap.add_argument('--sweep', type=int, default=1, help='also sweep a peak-picking readout (keeps probs in RAM)')
     a = ap.parse_args()
-    ev = a.ckpt.rsplit('.', 1)[0] + '.eval_maestro_val_midi.json'
-    cfg = json.load(open(ev)) if os.path.isfile(ev) else {}
+    import glob
+    ev = sorted(glob.glob(a.ckpt.rsplit('.', 1)[0] + '.eval_maestro_val_midi*.json'))
+    cfg = json.load(open(ev[0])) if ev else {}
     th = a.threshold if a.threshold is not None else cfg.get('threshold', 0.5)
     gap = a.min_gap if a.min_gap is not None else cfg.get('min_gap', 0)
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -140,14 +141,15 @@ def main():
         n_frames = int(c.length_ms[i] // CODEC_MS) + 1
         roll = notes_to_roll(c.piece(i), 0, n_frames)
         ref = roll_to_note_list(roll)
-        codes = encode_piece(model, c.piece(i), n_frames, device)
+        codes = encode_piece(model, piece_roller(model, c, i), n_frames, device)
         if a.depth:
             codes = codes[:, :a.depth]
-        on_p, fr_p, vel = decode_probs(model, codes, device)
-        est = outputs_to_notes(on_p, fr_p, vel, th, gap)
+        probs = decode_probs(model, codes, device)
+        on_p, fr_p, vel = probs[0], probs[-2], probs[-1]  # onset, (pedal-free in v2) frame, velocity
+        est = model.readout(probs, th, gap)
         m = match(ref, est)
         tpo += sum(abs(est[j][1] - ref[i_][1]) <= max(ONSET_TOL, 0.2 * (ref[i_][1] - ref[i_][0])) for i_, j in m.items())
-        if a.sweep:
+        if a.sweep and model.v == 1:
             cache.append((ref, (on_p.astype(np.float16), fr_p.astype(np.float16), vel.astype(np.int8))))
         on_t = np.array([r[0] for r in ref])
         on_sorted = np.sort(on_t)
@@ -223,7 +225,7 @@ def main():
     res['velocity_bin_err'] = {'exact': round(float(np.mean(ve == 0)), 3), 'within_1': round(float(np.mean(ve <= 1)), 3)}
     pr = np.array([r[2] for r in piece_rows]), np.array([r[5] for r in piece_rows])
     res['corr_density_f1'] = round(float(np.corrcoef(*pr)[0, 1]), 3) if len(piece_rows) > 2 else None
-    if a.sweep:
+    if a.sweep and model.v == 1:
         res['peak_readout_sweep'] = readout_sweep([(r, tuple(x.astype(np.float32) for x in p)) for r, p in cache])
         b = max(res['peak_readout_sweep'], key=lambda x: x['f1'])
         res['peak_readout_best'] = b

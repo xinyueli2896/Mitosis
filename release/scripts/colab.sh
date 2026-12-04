@@ -27,6 +27,8 @@
 #   (versions/ skipped) as pop909_midi; MAESTRO validation (maestro_val_midi)
 #   from the public c0smic1atte/midi-codec-ar repo.
 # Knobs: DRIVE, ARIA_FILES, MIX_FRAC (0.2), STRIDE (4), N_Q (8),
+#   CORPUS_SUFFIX (''; _r = corpora rebuilt with key releases + pedal), ROLL_VERSION (1; 2 needs _r),
+#   Q_DROPOUT (0), CODEC_DEPTH (AR on the first N codebooks), AR_SIZE (1), AR_LR (1e-4), AR_DROPOUT (0.1),
 #   CODEC_STEPS (120000), CODEC_BATCH (32), AR_FRAMES (3000), AR_BATCH (8), AR_STEPS (60000; ~20 h on an L4),
 #   WANDB (0), CODEC_RUN (rvq_aria_pop909_q8_s4), AR_RUN (ar_cp1_<CODEC_RUN minus rvq_>),
 #   ar_listen: AR_PROMPT (10), AR_SECONDS (30), N_LISTEN (4), TEMP (1.0), TOP_K (250)
@@ -55,6 +57,8 @@ for d in "$DRIVE"/ckpt/*/; do [[ -d "$d" && ! -e "ckpt/$(basename "$d")" ]] && l
 for d in tb_logs logs_csv; do [[ -e $d ]] || ln -s "$DRIVE/logs" $d; done
 CODEC_RUN="${CODEC_RUN:-rvq_aria_pop909_q8_s4}"
 AR_RUN="${AR_RUN:-ar_cp1_${CODEC_RUN#rvq_}}"
+# CORPUS_SUFFIX=_r selects corpora rebuilt with key releases + pedal (needed by ROLL_VERSION=2 codecs)
+CS="${CORPUS_SUFFIX:-}"; ARIA="aria_colab$CS"; POP="pop909_midi$CS"; MAE="maestro_val_midi$CS"
 mirror_ar() {  # sync the AR run's checkpoints to Drive (via a temp name, so a cut copy never replaces a good one)
     [[ "${AR_MIRROR:-1}" == 1 && -d "ckpt/$AR_RUN" ]] || return 0
     local dst="$DRIVE/ckpt_ar/$AR_RUN" f
@@ -103,29 +107,37 @@ save() { cp "data/$1".* "$DRIVE/data/"; }
 case "$STAGE" in
 data)
     pip -q install pytorch_lightning pretty_midi joblib huggingface_hub
-    if ! restore aria_colab; then
+    if ! restore $ARIA; then
         A=/content/aria; mkdir -p $A
         [[ -f $A/deduped.tar.gz ]] || wget -q --show-progress -O $A/deduped.tar.gz \
             https://huggingface.co/datasets/loubb/aria-midi/resolve/main/aria-midi-v1-deduped-ext.tar.gz
         [[ -d $A/deduped ]] || { mkdir -p $A/deduped; tar -xzf $A/deduped.tar.gz -C $A/deduped; }
-        python preprocess_time_grid.py prep --name aria_colab --midi_dir $A/deduped --max_files "${ARIA_FILES:-150000}"
-        save aria_colab
+        python preprocess_time_grid.py prep --name $ARIA --midi_dir $A/deduped --max_files "${ARIA_FILES:-150000}"
+        save $ARIA
     fi
-    if ! restore pop909_midi; then
+    if ! restore $POP; then
         [[ -d /content/POP909-Dataset ]] || git clone -q --depth 1 https://github.com/music-x-lab/POP909-Dataset /content/POP909-Dataset
-        python preprocess_time_grid.py prep --name pop909_midi --midi_dir /content/POP909-Dataset/POP909 --exclude_dir versions
-        save pop909_midi
+        python preprocess_time_grid.py prep --name $POP --midi_dir /content/POP909-Dataset/POP909 --exclude_dir versions
+        save $POP
     fi
-    if [[ ! -f data/maestro_val_midi.notes.bin ]]; then
-        python -c "from huggingface_hub import snapshot_download as s; s('c0smic1atte/midi-codec-ar', local_dir='.', allow_patterns=['data/maestro_val_midi*'])"
+    if [[ ! -f data/$MAE.notes.bin ]] && ! restore $MAE; then
+        if [[ -z "$CS" ]]; then
+            python -c "from huggingface_hub import snapshot_download as s; s('c0smic1atte/midi-codec-ar', local_dir='.', allow_patterns=['data/$MAE*'])"
+        else
+            M=/content/maestro; mkdir -p $M
+            [[ -f $M/maestro-v3.0.0/maestro-v3.0.0.csv ]] || { wget -q -O $M/midi.zip \
+                https://storage.googleapis.com/magentadata/datasets/maestro/v3.0.0/maestro-v3.0.0-midi.zip && unzip -q -o $M/midi.zip -d $M; }
+            python preprocess_time_grid.py prep --name $MAE --maestro_root $M/maestro-v3.0.0 --maestro_split validation
+            save $MAE
+        fi
     fi
-    for c in aria_colab pop909_midi maestro_val_midi; do echo "$c: $(python -c "import json;d=json.load(open('data/$c.json'));print(d['pieces'],'pieces',d['hours'],'h')" 2>/dev/null || ls -la data/$c.notes.bin)"; done
+    for c in $ARIA $POP $MAE; do echo "$c: $(python -c "import json;d=json.load(open('data/$c.json'));print(d['pieces'],'pieces',d['hours'],'h')" 2>/dev/null || ls -la data/$c.notes.bin)"; done
     df -h "$DRIVE" | tail -1
     ;;
 codec)
     mkdir -p "$DRIVE/ckpt/$CODEC_RUN"; [[ -e "ckpt/$CODEC_RUN" ]] || ln -s "$DRIVE/ckpt/$CODEC_RUN" "ckpt/$CODEC_RUN"
-    nohup python midi_rvq.py train --data data/aria_colab --mix_data data/pop909_midi --mix_frac "${MIX_FRAC:-0.2}" \
-        --val_data data/maestro_val_midi --stride "${STRIDE:-4}" --n_q "${N_Q:-8}" --q_dropout "${Q_DROPOUT:-0}" --max_steps "${CODEC_STEPS:-120000}" \
+    nohup python midi_rvq.py train --data data/$ARIA --mix_data data/$POP --mix_frac "${MIX_FRAC:-0.2}" \
+        --val_data data/$MAE --stride "${STRIDE:-4}" --n_q "${N_Q:-8}" --q_dropout "${Q_DROPOUT:-0}" --roll_version "${ROLL_VERSION:-1}" --max_steps "${CODEC_STEPS:-120000}" \
         --batch_size "${CODEC_BATCH:-32}" --workers 6 --wandb "${WANDB:-0}" --run_name "$CODEC_RUN" \
         >> "$DRIVE/logs/codec.log" 2>&1 &
     echo "codec training in the background (pid $!), log $DRIVE/logs/codec.log"
@@ -142,8 +154,9 @@ ar)
     if [[ ! -f "ckpt/$AR_RUN/last.ckpt" && -f "$DRIVE/ckpt_ar/$AR_RUN/last.ckpt" ]]; then
         echo "restoring $AR_RUN/last.ckpt from Drive"; cp "$DRIVE/ckpt_ar/$AR_RUN/last.ckpt" "ckpt/$AR_RUN/"
     fi
-    nohup python midi_ar.py train --run_name "$AR_RUN" --codec "$C" --arch cp --size 1 --lr 1e-4 --data data/aria_colab \
-        --mix_data data/pop909_midi --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
+    nohup python midi_ar.py train --run_name "$AR_RUN" --codec "$C" --arch cp --size "${AR_SIZE:-1}" \
+        --lr "${AR_LR:-1e-4}" --dropout "${AR_DROPOUT:-0.1}" ${CODEC_DEPTH:+--codec_depth "$CODEC_DEPTH"} --data data/$ARIA \
+        --mix_data data/$POP --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
         --batch_size "${AR_BATCH:-8}" --max_steps "${AR_STEPS:-60000}" --workers 6 --wandb "${WANDB:-0}" \
         >> "$DRIVE/logs/ar.log" 2>&1 &
     echo "AR training in the background (pid $!), log $DRIVE/logs/ar.log"
@@ -173,13 +186,13 @@ PY
 listen)
     C=$(best_codec)
     echo "codec $C"
-    python midi_rvq.py eval --ckpt "$C" --data data/maestro_val_midi --max_pieces "${EVAL_PIECES:-30}" \
+    python midi_rvq.py eval --ckpt "$C" --data data/$MAE --max_pieces "${EVAL_PIECES:-30}" \
         --thresholds 0.5 0.6 0.7 0.8 0.9 --min_gaps 0 2 | grep -v -E 'I0000|WARNING|TensorFlow|AVX'
-    read TH GAP < <(python -c "import json,glob;d=json.load(open(sorted(glob.glob('${C%.ckpt}.eval_maestro_val_midi.json'))[-1]));print(d['threshold'],d['min_gap'])")
+    read TH GAP < <(python -c "import json,glob;d=json.load(open(sorted(glob.glob('${C%.ckpt}.eval_$MAE.json'))[-1]));print(d['threshold'],d['min_gap'])")
     echo "read-out: threshold $TH, min_gap $GAP"
     command -v fluidsynth >/dev/null || { apt-get -qq update && apt-get -qq install -y fluidsynth fluid-soundfont-gm >/dev/null; }
     OUT="$DRIVE/listen/$CODEC_RUN"
-    for c in maestro_val_midi pop909_midi aria_colab; do
+    for c in $MAE $POP $ARIA; do
         python midi_rvq.py listen --ckpt "$C" --data data/$c --out "$OUT/$c" --n "${N_LISTEN:-4}" \
             --seconds "${LISTEN_SECONDS:-30}" --threshold "$TH" --min_gap "$GAP" | grep -E 'note F1'
     done
@@ -195,14 +208,14 @@ ar_listen)  # AR samples: continuations of held-out pieces (prompt AR_PROMPT s, 
     A=$(ls "ckpt/$AR_RUN"/*step=*.ckpt "$DRIVE/ckpt_ar/$AR_RUN"/*step=*.ckpt 2>/dev/null \
         | awk -F'val_loss=' '{print $2" "$0}' | sort -n | head -1 | cut -d' ' -f2-)
     echo "AR $A"; echo "codec $C"
-    J="${C%.ckpt}.eval_maestro_val_midi.json"
+    J="${C%.ckpt}.eval_$MAE.json"
     read TH GAP < <(python -c "import json,os;d=json.load(open('$J')) if os.path.exists('$J') else {};print(d.get('threshold',0.8),d.get('min_gap',2))")
     echo "read-out: threshold $TH, min_gap $GAP"
     command -v fluidsynth >/dev/null || { apt-get -qq update && apt-get -qq install -y fluidsynth fluid-soundfont-gm >/dev/null; }
     OUT="$DRIVE/listen/$AR_RUN"
-    # maestro_val_midi is held out whole; aria_colab and pop909_midi give their val pieces (i % 10 == 1). The AR
-    # trained on aria_colab's train split only, but on ALL of pop909_midi (it was the mixed-in corpus)
-    for c in maestro_val_midi:all aria_colab:val pop909_midi:val; do
+    # $MAE is held out whole; $ARIA and $POP give their val pieces (i % 10 == 1). The AR
+    # trained on $ARIA's train split only, but on ALL of $POP (it was the mixed-in corpus)
+    for c in $MAE:all $ARIA:val $POP:val; do
         python midi_ar.py sample --ckpt "$A" --codec "$C" --data "data/${c%%:*}" --split "${c##*:}" \
             --out "$OUT/${c%%:*}" --n "${N_LISTEN:-4}" --seconds "${AR_SECONDS:-30}" \
             --prompt_seconds "${AR_PROMPT:-10}" --temperature "${TEMP:-1.0}" --top_k "${TOP_K:-250}" \
@@ -221,7 +234,7 @@ ar_listen)  # AR samples: continuations of held-out pieces (prompt AR_PROMPT s, 
 codec_diag)  # where the pinned AR codec loses notes: MAESTRO val + Aria val error breakdown, json in $DRIVE/listen/$CODEC_RUN
     C=$(cat "$DRIVE/ckpt_ar/$AR_RUN/codec.txt")
     mkdir -p "$DRIVE/listen/$CODEC_RUN"
-    for spec in maestro_val_midi:all aria_colab:val; do
+    for spec in $MAE:all $ARIA:val; do
         python codec_diag.py --ckpt "$C" --data "data/${spec%%:*}" --split "${spec##*:}" --pieces "${DIAG_PIECES:-30}" \
             --out "$DRIVE/listen/$CODEC_RUN/diag_${spec%%:*}_${spec##*:}.json" 2>&1 | grep -v Warning
     done

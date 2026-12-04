@@ -74,8 +74,12 @@ def _pedal_intervals(ins, threshold=64):
     return downs
 
 
-def notes_from_midi(midi, pedal=True):
+def notes_from_midi(midi, pedal=True, extras=False):
     """Note records (NOTE_DTYPE, sorted by onset) and whether any pedal was found.
+
+    With extras, also the key-release duration of each note (ms, u2, same order: the key's own
+    note-off, cut at the next strike of that key on that track, never pedal-extended) and the
+    sustain-pedal intervals [(down ms, up ms)] merged over the non-drum tracks.
 
     Times come from the MIDI's own tempo map, so they are seconds of
     performance, not beats. With pedal, a note released while its track's
@@ -83,7 +87,7 @@ def notes_from_midi(midi, pedal=True):
     the same key on that track is struck again, which is what a recording
     hears. Drums are program 127 and never sustained.
     """
-    out, has_pedal = [], False
+    out, key_out, pedal_iv, has_pedal = [], [], [], False
     end_time = midi.get_end_time()
     for ins in midi.instruments:
         if not ins.notes:
@@ -91,6 +95,13 @@ def notes_from_midi(midi, pedal=True):
         program = 127 if ins.is_drum else ins.program
         n = np.array([[x.start, x.end, x.pitch, x.velocity] for x in ins.notes], dtype=np.float64)
         n = n[np.lexsort((n[:, 2], n[:, 0]))]
+        key_end = n[:, 1].copy()
+        for p in np.unique(n[:, 2]):
+            idx = np.where(n[:, 2] == p)[0]
+            key_end[idx[:-1]] = np.minimum(key_end[idx[:-1]], n[idx[1:], 0])
+        key_end = np.minimum(key_end, end_time)
+        if not ins.is_drum:
+            pedal_iv += [(d0, min(d1, end_time)) for d0, d1 in _pedal_intervals(ins) if d0 < end_time]
         if pedal and not ins.is_drum:
             downs = _pedal_intervals(ins)
             has_pedal |= bool(downs)
@@ -112,17 +123,31 @@ def notes_from_midi(midi, pedal=True):
         rec['velocity'] = n[:, 3]
         rec['program'] = program
         out.append(rec)
+        key_out.append(np.clip(np.rint(key_end * 1000) - on, 1, 65535).astype(np.uint16))
     if not out:
-        return np.zeros(0, NOTE_DTYPE), has_pedal
+        empty = np.zeros(0, NOTE_DTYPE), has_pedal
+        return empty + (np.zeros(0, np.uint16), np.zeros((0, 2), np.uint32)) if extras else empty
     notes = np.concatenate(out)
-    return notes[np.argsort(notes['onset_ms'], kind='stable')], has_pedal
+    order = np.argsort(notes['onset_ms'], kind='stable')
+    if not extras:
+        return notes[order], has_pedal
+    iv = sorted(pedal_iv)
+    merged = []
+    for d0, d1 in iv:  # union over tracks
+        if merged and d0 <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], d1)
+        else:
+            merged.append([d0, d1])
+    pedal_ms = np.rint(np.array(merged, np.float64).reshape(-1, 2) * 1000).astype(np.uint32)
+    return notes[order], has_pedal, np.concatenate(key_out)[order], pedal_ms
 
 
 def _piece(path, pedal):
+    """(notes, length_ms, shift, has_pedal, n velocities, key-release durations, pedal intervals ms)."""
     import pretty_midi
     try:
         midi = pretty_midi.PrettyMIDI(path)
-        notes, has_pedal = notes_from_midi(midi, pedal)
+        notes, has_pedal, key_dur, pedal_ms = notes_from_midi(midi, pedal, extras=True)
     except Exception:
         return None
     if len(notes) == 0:
@@ -130,7 +155,7 @@ def _piece(path, pedal):
     pitched = notes['pitch'][notes['program'] != 127]
     shift = (-int(pitched.min()), 127 - int(pitched.max())) if len(pitched) else (0, 0)
     length_ms = int((notes['onset_ms'].astype(np.int64) + notes['dur_ms']).max())
-    return notes, length_ms, shift, has_pedal, len(np.unique(notes['velocity']))
+    return notes, length_ms, shift, has_pedal, len(np.unique(notes['velocity'])), key_dur, pedal_ms
 
 
 # ---------------------------------------------------------------- corpus files
@@ -144,6 +169,12 @@ class Corpus:
         z = np.load(prefix + '.pieces.npz')
         self.start, self.count, self.length_ms = z['start'], z['count'], z['length_ms']
         self.shift, self.has_pedal, self.n_velocities = z['shift'], z['has_pedal'], z['n_velocities']
+        # sidecars of corpora built since key releases were kept (absent in older corpora)
+        self.has_release = os.path.isfile(prefix + '.keydur.bin') and os.path.isfile(prefix + '.pedal.npz')
+        if self.has_release:
+            self.key_dur = np.memmap(prefix + '.keydur.bin', dtype=np.uint16, mode='r')
+            zp = np.load(prefix + '.pedal.npz')
+            self.p_start, self.p_count, self.pedal_ms = zp['start'], zp['count'], zp['pedal_ms']
 
     def __len__(self):
         return len(self.count)
@@ -151,13 +182,33 @@ class Corpus:
     def piece(self, i):
         return self.notes[self.start[i]:self.start[i] + self.count[i]]
 
+    def key_release(self, i):
+        """Key-release durations (ms) of piece i's notes, same order as piece(i)."""
+        return self.key_dur[self.start[i]:self.start[i] + self.count[i]]
+
+    def pedal(self, i):
+        """Sustain-pedal intervals [(down ms, up ms)] of piece i."""
+        return self.pedal_ms[self.p_start[i]:self.p_start[i] + self.p_count[i]]
+
 
 def write_corpus(prefix, items):
-    """items: iterable of (source, path, piece tuple). Returns the summary dict."""
+    """items: iterable of (source, path, piece tuple). Returns the summary dict.
+
+    A 7-tuple piece (with key-release durations and pedal intervals) also writes the .keydur.bin
+    and .pedal.npz sidecars; 5-tuples (older corpora) write none."""
     start, count, length_ms, shift, pedal, nvel, names = [], [], [], [], [], [], []
-    n = 0
-    with open(prefix + '.notes.bin', 'wb') as f:
-        for source, path, (notes, ln, sh, hp, nv) in items:
+    p_start, p_count, p_iv, extras = [], [], [], None
+    n = n_iv = 0
+    with open(prefix + '.notes.bin', 'wb') as f, open(prefix + '.keydur.bin.tmp', 'wb') as fk:
+        for source, path, piece in items:
+            notes, ln, sh, hp, nv = piece[:5]
+            extras = len(piece) == 7 if extras is None else extras and len(piece) == 7
+            if extras:
+                fk.write(np.asarray(piece[5], np.uint16).tobytes())
+                p_start.append(n_iv)
+                p_count.append(len(piece[6]))
+                p_iv.append(np.asarray(piece[6], np.uint32).reshape(-1, 2))
+                n_iv += len(piece[6])
             f.write(notes.tobytes())
             start.append(n)
             count.append(len(notes))
@@ -170,6 +221,12 @@ def write_corpus(prefix, items):
     np.savez(prefix + '.pieces.npz', start=np.array(start, np.int64), count=np.array(count, np.int64),
              length_ms=np.array(length_ms, np.int64), shift=np.array(shift, np.int8).reshape(-1, 2),
              has_pedal=np.array(pedal, bool), n_velocities=np.array(nvel, np.int16))
+    if extras:
+        os.replace(prefix + '.keydur.bin.tmp', prefix + '.keydur.bin')
+        np.savez(prefix + '.pedal.npz', start=np.array(p_start, np.int64), count=np.array(p_count, np.int64),
+                 pedal_ms=np.concatenate(p_iv) if p_iv else np.zeros((0, 2), np.uint32))
+    else:
+        os.remove(prefix + '.keydur.bin.tmp')
     with open(prefix + '.txt', 'w') as f:
         for i, (s, p) in enumerate(names):
             f.write(f'{i}\t{s}\t{p}\n')
@@ -380,7 +437,8 @@ def subset_corpus(src, dst, pieces, seed=0):
         names = [line.rstrip('\n').split('\t', 2)[1:] for line in f]
     z = np.load(src + '.pieces.npz')
     items = ((names[i][0], names[i][1], (np.asarray(c.piece(i)), int(c.length_ms[i]), z['shift'][i],
-                                         bool(c.has_pedal[i]), int(c.n_velocities[i]))) for i in ids)
+                                         bool(c.has_pedal[i]), int(c.n_velocities[i]))
+              + ((np.asarray(c.key_release(i)), np.asarray(c.pedal(i))) if c.has_release else ())) for i in ids)
     res = write_corpus(dst, items)
     res['subset_of'], res['seed'] = os.path.basename(src), seed
     with open(dst + '.json', 'w') as f:

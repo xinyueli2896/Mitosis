@@ -31,7 +31,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 import midi_rvq
-from midi_rvq import MixedRollDataset, RollDataset, notes_to_roll
+from midi_rvq import MixedRollDataset, RollDataset, piece_roll
 from preprocess_time_grid import CODEC_MS, Corpus
 
 
@@ -90,12 +90,13 @@ class Block(nn.Module):
 
 class MidiAR(L.LightningModule):
     def __init__(self, codec_ckpt, d=1024, layers=24, heads=16, dropout=0.1, lr=3e-4, total_steps=500000,
-                 warmup=4000, context=50):
+                 warmup=4000, context=50, codec_depth=None):
         super().__init__()
         self.save_hyperparameters()
         self.codec = midi_rvq.MidiRVQ.load_from_checkpoint(codec_ckpt, map_location='cpu', weights_only=False)
         self.codec.requires_grad_(False)
-        self.K, self.V = self.codec.hparams.n_q, self.codec.hparams.n_codes
+        # codec_depth: model only the first N codebooks (a codec trained with quantizer dropout decodes any prefix)
+        self.K, self.V = codec_depth or self.codec.hparams.n_q, self.codec.hparams.n_codes
         self.special = self.V  # pad / start token of every codebook
         self.emb = nn.ModuleList([nn.Embedding(self.V + 1, d) for _ in range(self.K)])
         self.blocks = nn.ModuleList([Block(d, heads, dropout) for _ in range(layers)])
@@ -116,7 +117,7 @@ class MidiAR(L.LightningModule):
         """Roll windows [B, 3, 88, T + 2C] -> codes of the middle T roll frames [B, T / stride, K]."""
         c = self.hparams.context // self.codec.stride  # context is a whole number of code frames
         self.codec.eval()  # frozen: in train mode its EMA codebooks would update (Lightning re-enters train mode)
-        return self.codec.encode(roll)[:, c:roll.shape[-1] - c]
+        return self.codec.encode(roll)[:, c:roll.shape[-1] - c, :self.K]
 
     def forward(self, inp, pos=None, caches=None):
         """inp [B, S, K] token ids (delayed) -> logits [B, S, K, V]."""
@@ -233,13 +234,14 @@ class MidiCP(L.LightningModule):
                  inter=[1024, 3072, 4096, 5120])
 
     def __init__(self, codec_ckpt, size=1, dropout=0.1, lr=1e-4, total_steps=500000, warmup=4000, context=50,
-                 max_frames=2048, local_layers=3, local_heads=8, local_inter=768):
+                 max_frames=2048, local_layers=3, local_heads=8, local_inter=768, codec_depth=None):
         super().__init__()
         self.save_hyperparameters()
         from transformers.models.roformer.modeling_roformer import RoFormerConfig, RoFormerEncoder
         self.codec = midi_rvq.MidiRVQ.load_from_checkpoint(codec_ckpt, map_location='cpu', weights_only=False)
         self.codec.requires_grad_(False)
-        self.K, self.V = self.codec.hparams.n_q, self.codec.hparams.n_codes
+        # codec_depth: model only the first N codebooks (a codec trained with quantizer dropout decodes any prefix)
+        self.K, self.V = codec_depth or self.codec.hparams.n_q, self.codec.hparams.n_codes
         self.sos = self.K * self.V  # local <sos>
         h = self.SIZES['hidden'][size]
         cfg = lambda **kw: RoFormerConfig(hidden_size=h, hidden_act='gelu', hidden_dropout_prob=dropout,
@@ -337,30 +339,38 @@ class MidiCP(L.LightningModule):
 def train(args):
     n_gpus = max(torch.cuda.device_count(), 1)
     mix = (f'+{os.path.basename(args.mix_data)}{args.mix_frac:g}' if args.mix_data and args.mix_frac > 0 else '')
-    st = torch.load(args.codec, map_location='cpu', weights_only=False)['hyper_parameters'].get('stride', 1)
+    hp = torch.load(args.codec, map_location='cpu', weights_only=False)['hyper_parameters']
+    st, cv = hp.get('stride', 1), hp.get('roll_version', 1)
+    if args.codec_depth and (args.codec_depth > hp['n_q'] or (args.codec_depth < hp['n_q'] and not hp.get('q_dropout'))):
+        raise SystemExit(f"--codec_depth {args.codec_depth}: the codec has {hp['n_q']} codebooks"
+                         + ('' if args.codec_depth > hp['n_q'] else ' and was not trained with quantizer dropout'))
     if args.frames % st:
         raise SystemExit(f'--frames {args.frames} must be a multiple of the codec stride {st}')
     args.context = -(-args.context // st) * st  # whole code frames on each side
     if args.arch == 'cp':
         model = MidiCP(args.codec, size=args.size, dropout=args.dropout, lr=args.lr, total_steps=args.max_steps,
-                       warmup=args.warmup, context=args.context, max_frames=max(2048, args.frames // st + 1))
+                       warmup=args.warmup, context=args.context, max_frames=max(2048, args.frames // st + 1),
+                       codec_depth=args.codec_depth)
         arch = f'cp{args.size}'
     else:
         model = MidiAR(args.codec, d=args.d, layers=args.layers, heads=args.heads, dropout=args.dropout, lr=args.lr,
-                       total_steps=args.max_steps, warmup=args.warmup, context=args.context)
+                       total_steps=args.max_steps, warmup=args.warmup, context=args.context,
+                       codec_depth=args.codec_depth)
         arch = f'd{args.d}x{args.layers}'
     # the name holds no GPU count, so a resubmit on another number of GPUs still resumes
     name = args.run_name or (f'midi_ar_{os.path.basename(args.data)}{mix}_q{model.K}' + (f'_s{st}' if st > 1 else '')
                              + f'_{arch}')
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     win = args.frames + 2 * args.context
-    tr = RollDataset(args.data, win, args.batch_size, split='all' if args.val_data else 'train', stretch=args.stretch)
+    tr = RollDataset(args.data, win, args.batch_size, split='all' if args.val_data else 'train', stretch=args.stretch,
+                     version=cv)
     if args.mix_data and args.mix_frac > 0:
-        tr = MixedRollDataset(tr, RollDataset(args.mix_data, win, args.batch_size, split='all', stretch=args.stretch),
+        tr = MixedRollDataset(tr, RollDataset(args.mix_data, win, args.batch_size, split='all', stretch=args.stretch,
+                                              version=cv),
                               args.mix_frac)
         print(f'training windows: {1 - args.mix_frac:.0%} {args.data}, {args.mix_frac:.0%} {args.mix_data}')
-    va = (RollDataset(args.val_data, win, args.batch_size, split='all', seed=0) if args.val_data
-          else RollDataset(args.data, win, args.batch_size, split='val', seed=0))
+    va = (RollDataset(args.val_data, win, args.batch_size, split='all', seed=0, version=cv) if args.val_data
+          else RollDataset(args.data, win, args.batch_size, split='val', seed=0, version=cv))
     ckpt = L.callbacks.ModelCheckpoint(monitor='val_loss', mode='min', save_top_k=3, save_last=True,
                                        enable_version_counter=False, dirpath=f'ckpt/{name}',
                                        filename=name + '.{step}.{val_loss:.4f}')
@@ -420,8 +430,8 @@ def sample(args):
         prompt = None
         if P:
             notes = c.piece(i)
-            roll = torch.from_numpy(notes_to_roll(notes, 0, P + ctx))[None].to(device)
-            prompt = model.codec.encode(roll)[:, :P // st]
+            roll = torch.from_numpy(piece_roll(c, i, 0, P + ctx, getattr(model.codec, 'v', 1)))[None].to(device)
+            prompt = model.codec.encode(roll)[:, :P // st, :model.K]
             orig = [(int(a['onset_ms']) / 1000, (int(a['onset_ms']) + int(a['dur_ms'])) / 1000, int(a['pitch']),
                      int(a['velocity']), 0) for a in notes
                     if a['program'] != 127 and a['onset_ms'] < n_roll * CODEC_MS]
@@ -441,6 +451,8 @@ def main():
     sub = ap.add_subparsers(dest='stage', required=True)
     t = sub.add_parser('train')
     t.add_argument('--codec', required=True, help='MIDI RVQ checkpoint (midi_rvq.py), kept frozen')
+    t.add_argument('--codec_depth', type=int, default=None,
+                   help='model only the first N codebooks (needs a codec trained with --q_dropout)')
     t.add_argument('--data', required=True, help='note corpus prefix, e.g. data/aria_dedup')
     t.add_argument('--mix_data', default=None, help='a second corpus mixed in at --mix_frac, e.g. data/maestro_train_midi')
     t.add_argument('--mix_frac', type=float, default=0.15)

@@ -152,12 +152,115 @@ def note_f1(ref, est, onset_tol=2, with_offset=False, with_velocity=False):
     return p, r_, 2 * p * r_ / max(1e-9, p + r_)
 
 
+# ---------------------------------------------------------------- roll v2: key releases + pedal
+#
+# v1 (above) marks a key as sounding for its pedal-extended duration. v2 keeps what the player did:
+# per key row (88 keys + one pedal row) an onset and an offset channel as soft targets (a triangle
+# of half-width ONSET_J frames around the exact time, Kong et al. 2021, so sub-frame timing survives
+# and a near miss is not a full miss), a key-down frame channel ending at the key's own release, and
+# the onset velocity. Pedal-extended durations are rebuilt at read-out (fold_pedal), as a piano does.
+
+ROWS_V2, CH_V2, ONSET_J = N_KEYS + 1, 4, 2  # 88 keys + pedal; onset, offset, frame, velocity
+
+
+def _tri(roll_ch, k, t_frames, n_frames, J=ONSET_J):
+    """Max-accumulate a triangle 1 - |f - t| / J (frames) around each fractional time t on row k."""
+    if len(t_frames) == 0:
+        return
+    for d in range(-J, J + 1):
+        f = np.rint(t_frames).astype(np.int64) + d
+        v = 1.0 - np.abs(f - t_frames) / J
+        ok = (f >= 0) & (f < n_frames) & (v > 0)
+        np.maximum.at(roll_ch, (k[ok], f[ok]), v[ok].astype(np.float32))
+
+
+def notes_to_roll_v2(notes, key_dur, pedal_ms, start_ms, n_frames, stretch=1.0, shift=0, keep_drums=False):
+    """[4, 89, n_frames] float32: onset, offset (soft), key-down frame, velocity; row 88 is the sustain pedal."""
+    roll = np.zeros((CH_V2, ROWS_V2, n_frames), np.float32)
+    if len(notes):
+        keep = np.ones(len(notes), bool) if keep_drums else notes['program'] != 127
+        notes, key_dur = notes[keep], np.asarray(key_dur)[keep]
+        on = (notes['onset_ms'].astype(np.float64) * stretch - start_ms) / CODEC_MS  # fractional frames
+        off = on + key_dur.astype(np.float64) * stretch / CODEC_MS
+        c = np.rint(on).astype(np.int64)
+        e = np.maximum(np.rint(off).astype(np.int64), c + 1)
+        k = notes['pitch'].astype(np.int64) + shift - LOW
+        sel = (e > 0) & (c < n_frames) & (k >= 0) & (k < N_KEYS)
+        on, off, c, e, k, vel = on[sel], off[sel], c[sel], e[sel], k[sel], notes['velocity'][sel]
+        diff = np.zeros((ROWS_V2, n_frames + 1), np.int32)
+        np.add.at(diff, (k, np.clip(c, 0, n_frames)), 1)
+        np.add.at(diff, (k, np.clip(e, 0, n_frames)), -1)
+        roll[2] = np.cumsum(diff, axis=1)[:, :n_frames] > 0
+        _tri(roll[0], k, on, n_frames)
+        _tri(roll[1], k, off, n_frames)
+        o = (c >= 0) & (c < n_frames)
+        roll[3, k[o], c[o]] = vel[o] / 127.0
+    if len(pedal_ms):
+        pd = (np.asarray(pedal_ms, np.float64) * stretch - start_ms) / CODEC_MS  # [n, 2] fractional frames
+        pd = pd[(pd[:, 1] > 0) & (pd[:, 0] < n_frames)]
+        row = np.full(len(pd), N_KEYS)
+        for a, b in np.clip(np.rint(pd), 0, n_frames).astype(np.int64):
+            roll[2, N_KEYS, a:max(b, a + 1)] = 1
+        _tri(roll[0], row, pd[:, 0], n_frames)
+        _tri(roll[1], row, pd[:, 1], n_frames)
+    return roll
+
+
+def _peaks(p, threshold, win=ONSET_J):
+    """Local maxima over +-win frames per row, at or above threshold; a flat top counts once."""
+    from scipy.ndimage import maximum_filter1d
+    pk = (p >= threshold) & (p >= maximum_filter1d(p, 2 * win + 1, axis=1))
+    pk[:, 1:] &= ~pk[:, :-1]
+    return pk
+
+
+def outputs_to_notes_v2(onset_p, offset_p, frame_p, vel_bin, threshold=0.5, offset_threshold=0.5,
+                        frame_threshold=0.5, fold=True):
+    """Notes [(onset frame, end frame, key, velocity)] from v2 outputs [89, T] (row 88: pedal).
+
+    A note starts at an onset peak and ends at the first of: its key's next onset, an offset peak,
+    the frame output dropping below frame_threshold. With fold, a key released while the pedal is
+    down then sounds until the pedal lifts or the key is struck again (as notes_from_midi folds),
+    so the notes compare with v1 read-outs and pedal-folded references.
+    """
+    on, offp = _peaks(onset_p[:N_KEYS], threshold), _peaks(offset_p[:N_KEYS], offset_threshold)
+    act = frame_p[:N_KEYS] >= frame_threshold
+    T = on.shape[1]
+    notes = []
+    for k in np.flatnonzero(on.any(1)):
+        ts = np.flatnonzero(on[k])
+        for i, t in enumerate(ts):
+            stop = ts[i + 1] if i + 1 < len(ts) else T
+            o = np.flatnonzero(offp[k, t + 1:stop])
+            a = np.flatnonzero(~act[k, t + 1:stop])
+            e = min(t + 1 + (o[0] if len(o) else stop - t - 1), t + 1 + (a[0] if len(a) else stop - t - 1), stop)
+            notes.append([int(t), int(max(e, t + 1)), int(k), int(vel_bin[k, t]) * 8 + 4, int(stop)])
+    if fold and notes:
+        down = np.r_[False, frame_p[N_KEYS] >= frame_threshold, False]
+        edges = np.flatnonzero(np.diff(down.astype(np.int8)))
+        ivs = edges.reshape(-1, 2)  # [down frame, up frame)
+        starts = ivs[:, 0]
+        for n in notes:
+            j = np.searchsorted(starts, n[1], side='right') - 1
+            if j >= 0 and n[1] < ivs[j, 1]:
+                n[1] = int(min(ivs[j, 1], n[4]))
+    notes.sort(key=lambda n: (n[0], n[2]))
+    return [tuple(n[:4]) for n in notes]
+
+
+def roll_v2_to_note_list(roll):
+    """Reference notes from a v2 target roll, read as outputs_to_notes_v2 reads outputs (pedal-folded)."""
+    return outputs_to_notes_v2(roll[0], roll[1], roll[2], np.floor(roll[3] * 127 / 8).astype(np.int64))
+
+
 class RollDataset(IterableDataset):
     """Random windows of a note corpus as [B, 3, 88, T] rolls (train: stretch and pitch shift)."""
 
     def __init__(self, prefix, n_frames, batch_size, split='train', stretch=0.1, max_shift=5, keep_drums=False,
-                 split_ratio=10, seed=None):
-        self.prefix, self.T, self.B, self.split = prefix, n_frames, batch_size, split
+                 split_ratio=10, seed=None, version=1):
+        self.prefix, self.T, self.B, self.split, self.version = prefix, n_frames, batch_size, split, version
+        if version == 2 and not os.path.isfile(prefix + '.keydur.bin'):
+            raise SystemExit(f'{prefix}: roll v2 needs key releases; rebuild it with preprocess_time_grid.py prep')
         self.stretch = stretch if split == 'train' else 0.0
         self.max_shift = max_shift if split == 'train' else 0
         self.keep_drums, self.seed = keep_drums, seed
@@ -180,7 +283,7 @@ class RollDataset(IterableDataset):
         span = max(0.0, self.corpus.length_ms[sid] * a - self.T * CODEC_MS)
         s0 = round(rng.uniform(0, span) / CODEC_MS) * CODEC_MS
         sh = int(rng.integers(-self.max_shift, self.max_shift + 1)) if self.max_shift else 0
-        return notes_to_roll(self.corpus.piece(sid), s0, self.T, a, sh, self.keep_drums)
+        return piece_roll(self.corpus, sid, s0, self.T, self.version, a, sh, self.keep_drums)
 
     def __iter__(self):
         rng = np.random.default_rng(self.seed)
@@ -189,6 +292,14 @@ class RollDataset(IterableDataset):
             order = np.resize(order, -(-len(order) // self.B) * self.B)  # a short split still fills batches
             for i in range(0, len(order), self.B):
                 yield torch.from_numpy(np.stack([self.window(sid, rng) for sid in order[i:i + self.B]]))
+
+
+def piece_roll(corpus, i, start_ms, n_frames, version=1, stretch=1.0, shift=0, keep_drums=False):
+    """Roll of piece i of a Corpus in the codec's input format (v1 [3, 88, T], v2 [4, 89, T])."""
+    if version == 2:
+        return notes_to_roll_v2(corpus.piece(i), corpus.key_release(i), corpus.pedal(i), start_ms, n_frames,
+                                stretch, shift, keep_drums)
+    return notes_to_roll(corpus.piece(i), start_ms, n_frames, stretch, shift, keep_drums)
 
 
 class MixedRollDataset(IterableDataset):
@@ -365,28 +476,48 @@ class ResidualVQ(nn.Module):
 
 
 class MidiRVQ(L.LightningModule):
+    """roll_version 1: [3, 88, T] rolls (onset, pedal-extended frame, velocity).
+    roll_version 2: [4, 89, T] rolls (soft onset, soft offset, key-down frame, velocity; row 88 the pedal)."""
+
     def __init__(self, n_q=4, n_codes=1024, dim=128, d=512, n_res=8, n_attn=4, lr=3e-4, total_steps=200000,
-                 onset_pos_weight=10.0, commit_weight=0.25, stride=1, q_dropout=0.0, min_q=None):
+                 onset_pos_weight=10.0, commit_weight=0.25, stride=1, q_dropout=0.0, min_q=None, roll_version=1):
         super().__init__()
         self.save_hyperparameters()
         self.stride = stride  # roll frames per code frame (1: a code frame every 20 ms)
-        self.enc = Stack(3 * N_KEYS, dim, d, n_res, n_attn, down=stride)
+        self.v = roll_version
+        self.rows, ch, self.n_bin = (N_KEYS, 3, 2) if roll_version == 1 else (ROWS_V2, CH_V2, 3)
+        self.enc = Stack(ch * self.rows, dim, d, n_res, n_attn, down=stride)
         self.rvq = ResidualVQ(n_q, n_codes, dim, q_dropout, min_q)
-        self.dec = Stack(dim, N_KEYS * (2 + N_VEL), d, n_res, n_attn, up=stride)
+        self.dec = Stack(dim, self.rows * (self.n_bin + N_VEL), d, n_res, n_attn, up=stride)
 
     def encode(self, roll):
-        """roll [B, 3, 88, T] -> codes [B, T / stride, n_q] (T a multiple of stride)."""
+        """roll [B, C, rows, T] -> codes [B, T / stride, n_q] (T a multiple of stride)."""
         return self.rvq(self.enc(roll.flatten(1, 2)))[1]
 
     def _heads(self, h):
+        """Logits: v1 onset, frame [B, 88, T]; v2 onset, offset, frame [B, 89, T]; then velocity [B, rows, 16, T]."""
         B, _, T = h.shape
-        h = h.view(B, N_KEYS, 2 + N_VEL, T)
-        return h[:, :, 0], h[:, :, 1], h[:, :, 2:]  # onset, frame [B, 88, T]; velocity [B, 88, 16, T]
+        h = h.view(B, self.rows, self.n_bin + N_VEL, T)
+        return tuple(h[:, :, j] for j in range(self.n_bin)) + (h[:, :, self.n_bin:],)
+
+    def _probs(self, heads):
+        return tuple(torch.sigmoid(x) for x in heads[:-1]) + (heads[-1].argmax(2),)
 
     def decode(self, codes):
-        """codes [B, T, n_q] -> onset prob, frame prob [B, 88, T * stride], velocity bin [B, 88, T * stride]."""
-        on, fr, vel = self._heads(self.dec(self.rvq.decode_codes(codes)))
-        return torch.sigmoid(on), torch.sigmoid(fr), vel.argmax(2)
+        """codes [B, T, n <= n_q] -> per-row probabilities [B, rows, T * stride] (v1: onset, frame; v2: onset,
+        offset, frame) and the velocity bin [B, rows, T * stride]."""
+        return self._probs(self._heads(self.dec(self.rvq.decode_codes(codes))))
+
+    def readout(self, probs, threshold=0.5, min_gap=0, frame_threshold=None):
+        """Notes from one item's decoded numpy outputs (as decode returns them, batch index taken)."""
+        if self.v == 1:
+            return outputs_to_notes(*probs, threshold, min_gap, frame_threshold)
+        return outputs_to_notes_v2(*probs, threshold=threshold, offset_threshold=0.5,
+                                   frame_threshold=0.5 if frame_threshold is None else frame_threshold)
+
+    def reference(self, roll):
+        """Reference notes of one numpy input roll, read the way readout reads outputs."""
+        return roll_to_note_list(roll) if self.v == 1 else roll_v2_to_note_list(roll)
 
     def forward(self, roll):
         z = self.enc(roll.flatten(1, 2))
@@ -394,16 +525,29 @@ class MidiRVQ(L.LightningModule):
         return self._heads(self.dec(q)), codes, commit
 
     def losses(self, roll):
-        (on, fr, vel), codes, commit = self(roll)
-        on_t, fr_t = roll[:, 0], roll[:, 1]
-        l_on = F.binary_cross_entropy_with_logits(on.float(), on_t, pos_weight=torch.tensor(self.hparams.onset_pos_weight,
-                                                                                           device=on.device))
-        l_fr = F.binary_cross_entropy_with_logits(fr.float(), fr_t)
-        m = on_t > 0
-        vel_t = (roll[:, 2] * 127 / 8).floor().long().clamp(0, N_VEL - 1)
-        l_vel = F.cross_entropy(vel.float().permute(0, 1, 3, 2)[m], vel_t[m]) if m.any() else on.new_zeros(())
-        loss = l_on + l_fr + 0.5 * l_vel + self.hparams.commit_weight * commit
-        return loss, dict(onset=l_on, frame=l_fr, velocity=l_vel, commit=commit), (on, fr, vel), codes
+        heads, codes, commit = self(roll)
+        pw = torch.tensor(self.hparams.onset_pos_weight, device=roll.device)
+        bce = F.binary_cross_entropy_with_logits
+        vel = heads[-1]
+        if self.v == 1:
+            on, fr = heads[0], heads[1]
+            l_on = bce(on.float(), roll[:, 0], pos_weight=pw)
+            l_fr = bce(fr.float(), roll[:, 1])
+            m, vel_in = roll[:, 0] > 0, roll[:, 2]
+            parts = dict(onset=l_on, frame=l_fr)
+        else:
+            on, off, fr = heads[0], heads[1], heads[2]
+            l_on = bce(on.float(), roll[:, 0], pos_weight=pw)
+            l_off = bce(off.float(), roll[:, 1], pos_weight=pw)
+            l_fr = bce(fr.float(), roll[:, 2])
+            m, vel_in = roll[:, 3] > 0, roll[:, 3]
+            parts = dict(onset=l_on, offset=l_off, frame=l_fr)
+        vel_t = (vel_in * 127 / 8).floor().long().clamp(0, N_VEL - 1)
+        l_vel = F.cross_entropy(vel.float().permute(0, 1, 3, 2)[m], vel_t[m]) if m.any() else roll.new_zeros(())
+        parts.update(velocity=l_vel, commit=commit)
+        loss = sum(v for k, v in parts.items() if k not in ('velocity', 'commit')) + 0.5 * l_vel \
+            + self.hparams.commit_weight * commit
+        return loss, parts, heads, codes
 
     def training_step(self, roll, i):
         loss, parts, _, _ = self.losses(roll)
@@ -412,14 +556,17 @@ class MidiRVQ(L.LightningModule):
             self.log(f'train/{k}', v)
         return loss
 
+    def _f1s(self, roll, probs):
+        probs = [x.float().cpu().numpy() if x.is_floating_point() else x.cpu().numpy() for x in probs]
+        rolls = roll.float().cpu().numpy()
+        return np.array([[note_f1(self.reference(rolls[b]), est, **kw)[2]
+                          for kw in ({}, {'with_offset': True}, {'with_velocity': True})]
+                         for b, est in ((b, self.readout([x[b] for x in probs])) for b in range(len(roll)))])
+
     def validation_step(self, roll, i):
-        loss, parts, (on, fr, vel), codes = self.losses(roll)
+        loss, parts, heads, codes = self.losses(roll)
         self.log('val_loss', loss, sync_dist=True)
-        on, fr, vel = torch.sigmoid(on).float().cpu().numpy(), torch.sigmoid(fr).float().cpu().numpy(), vel.argmax(2).cpu().numpy()
-        f = np.array([[note_f1(roll_to_note_list(r), est, **kw)[2] for kw in
-                       ({}, {'with_offset': True}, {'with_velocity': True})]
-                      for r, est in ((roll[b].float().cpu().numpy(), outputs_to_notes(on[b], fr[b], vel[b]))
-                                     for b in range(len(roll)))])
+        f = self._f1s(roll, self._probs(heads))
         self.log('val_note_f1', float(f[:, 0].mean()), sync_dist=True)
         self.log('val_note_offset_f1', float(f[:, 1].mean()), sync_dist=True)
         self.log('val_note_velocity_f1', float(f[:, 2].mean()), sync_dist=True)
@@ -427,11 +574,8 @@ class MidiRVQ(L.LightningModule):
             self.log(f'val_codes_used_q{q}', float(codes[..., q].unique().numel()), sync_dist=True)
         if self.hparams.get('q_dropout', 0) > 0:  # the shallowest prefix the codec was trained to decode
             n = self.rvq.min_q
-            o, fr2, v2 = self.decode(codes[..., :n])
-            o, fr2, v2 = o.float().cpu().numpy(), fr2.float().cpu().numpy(), v2.cpu().numpy()
-            f2 = [note_f1(roll_to_note_list(roll[b].float().cpu().numpy()), outputs_to_notes(o[b], fr2[b], v2[b]))[2]
-                  for b in range(len(roll))]
-            self.log(f'val_note_f1_q{n}', float(np.mean(f2)), sync_dist=True)
+            self.log(f'val_note_f1_q{n}', float(self._f1s(roll, self.decode(codes[..., :n]))[:, 0].mean()),
+                     sync_dist=True)
         return loss
 
     def configure_optimizers(self):
@@ -446,14 +590,19 @@ class MidiRVQ(L.LightningModule):
 @torch.no_grad()
 def encode_piece(model, notes, n_frames, device, window=1000, context=100):
     """Codes [ceil(n_frames / stride), n_q] for a whole piece (n_frames roll frames of 20 ms), in windows
-    with `context` roll frames of real input on each side."""
+    with `context` roll frames of real input on each side. `notes` is a piece's note records (v1 codecs)
+    or a function (start_ms, n_frames) -> roll, e.g. piece_roller(model, corpus, i) (any codec)."""
+    if not callable(notes):
+        if getattr(model, 'v', 1) != 1:
+            raise ValueError('a roll v2 codec needs key releases and pedal: pass piece_roller(model, corpus, i)')
+        notes = (lambda n: lambda a, t: notes_to_roll(n, a, t))(notes)
     st = model.stride
     window, context = -(-window // st) * st, -(-context // st) * st  # whole code frames
     n_pad = -(-n_frames // st) * st
     out = np.zeros((n_pad // st, model.hparams.n_q), np.int16)
     for s in range(0, n_pad, window):
         a, b = max(0, s - context), min(n_pad, s + window + context)
-        roll = torch.from_numpy(notes_to_roll(notes, a * CODEC_MS, b - a))[None].to(device)
+        roll = torch.from_numpy(notes(a * CODEC_MS, b - a))[None].to(device)
         codes = model.encode(roll)[0].cpu().numpy()
         e = min(s + window, n_pad)
         out[s // st:e // st] = codes[(s - a) // st:(e - a) // st]
@@ -463,27 +612,35 @@ def encode_piece(model, notes, n_frames, device, window=1000, context=100):
 @torch.no_grad()
 def decode_piece(model, codes, device, window=1000, context=100, threshold=0.5, min_gap=0, frame_threshold=None):
     """Notes [(onset s, end s, pitch, velocity)] from codes [T, n_q], decoded in overlapping windows."""
-    on_p, fr_p, vel = decode_probs(model, codes, device, window, context)
+    probs = decode_probs(model, codes, device, window, context)
     return [(t0 * CODEC_MS / 1000, t1 * CODEC_MS / 1000, k + LOW, v)
-            for t0, t1, k, v in outputs_to_notes(on_p, fr_p, vel, threshold, min_gap, frame_threshold)]
+            for t0, t1, k, v in model.readout(probs, threshold, min_gap, frame_threshold)]
 
 
 @torch.no_grad()
 def decode_probs(model, codes, device, window=1000, context=100):
-    """Onset and frame probabilities and velocity bins [88, T * stride] from codes [T, n_q] (window, context in
-    roll frames)."""
+    """model.decode's outputs for a whole piece, [rows, T * stride] each (v1: onset, frame probabilities and
+    velocity bins over 88 keys; v2: onset, offset, frame, velocity over 89 rows), from codes [T, n]
+    (n <= n_q), decoded in overlapping windows (window, context in roll frames)."""
     st = model.stride
     window, context = max(1, window // st), -(-context // st)  # in code frames
     T = len(codes)
-    on_p, fr_p, vel = (np.zeros((N_KEYS, T * st), np.float32), np.zeros((N_KEYS, T * st), np.float32),
-                       np.zeros((N_KEYS, T * st), np.int64))
+    out = None
     for s in range(0, T, window):
         a, b = max(0, s - context), min(T, s + window + context)
-        o, f, v = model.decode(torch.from_numpy(np.asarray(codes[a:b], np.int64))[None].to(device))
+        res = model.decode(torch.from_numpy(np.asarray(codes[a:b], np.int64))[None].to(device))
+        if out is None:
+            out = [np.zeros((x.shape[1], T * st), np.float32 if x.is_floating_point() else np.int64) for x in res]
         e = min(s + window, T)
-        on_p[:, s * st:e * st], fr_p[:, s * st:e * st], vel[:, s * st:e * st] = (
-            t[0, :, (s - a) * st:(e - a) * st].float().cpu().numpy() for t in (o, f, v))
-    return on_p, fr_p, vel
+        for o, t in zip(out, res):
+            o[:, s * st:e * st] = t[0, :, (s - a) * st:(e - a) * st].float().cpu().numpy()
+    return tuple(out)
+
+
+def piece_roller(model, corpus, i):
+    """(start_ms, n_frames) -> roll of corpus piece i in model's input format, for encode_piece."""
+    v = getattr(model, 'v', 1)
+    return lambda a, t: piece_roll(corpus, i, a, t, v)
 
 
 def load(ckpt, device):
@@ -502,19 +659,20 @@ def train(args):
     name = args.run_name or (f'midi_rvq_{os.path.basename(args.data)}{mix}_q{args.n_q}x{args.n_codes}_d{args.d}{st}'
                              f'_batch{args.batch_size * n_gpus}')
     args.min_q = args.min_q or max(1, args.n_q // 2)
+    v = args.roll_version
     model = MidiRVQ(n_q=args.n_q, n_codes=args.n_codes, dim=args.dim, d=args.d, n_res=args.n_res, n_attn=args.n_attn,
                     lr=args.lr, total_steps=args.max_steps, stride=args.stride, q_dropout=args.q_dropout,
-                    min_q=args.min_q)
+                    min_q=args.min_q, roll_version=v)
     # with a separate validation corpus the main corpus needs no held-out pieces
     tr = RollDataset(args.data, args.frames, args.batch_size, split='all' if args.val_data else 'train',
-                     stretch=args.stretch)
+                     stretch=args.stretch, version=v)
     if args.mix_data and args.mix_frac > 0:
         # the mixed corpus is training data in full (split 'all'); validate on a separate corpus
         tr = MixedRollDataset(tr, RollDataset(args.mix_data, args.frames, args.batch_size, split='all',
-                                              stretch=args.stretch), args.mix_frac)
+                                              stretch=args.stretch, version=v), args.mix_frac)
         print(f'training windows: {1 - args.mix_frac:.0%} {args.data}, {args.mix_frac:.0%} {args.mix_data}')
-    va = (RollDataset(args.val_data, args.frames, args.batch_size, split='all', seed=0) if args.val_data
-          else RollDataset(args.data, args.frames, args.batch_size, split='val', seed=0))
+    va = (RollDataset(args.val_data, args.frames, args.batch_size, split='all', seed=0, version=v) if args.val_data
+          else RollDataset(args.data, args.frames, args.batch_size, split='val', seed=0, version=v))
     ckpt = L.callbacks.ModelCheckpoint(monitor='val_note_f1', mode='max', save_top_k=3, save_last=True,
                                        enable_version_counter=False, dirpath=f'ckpt/{name}',
                                        filename=name + '.{step}.{val_note_f1:.4f}')
@@ -554,7 +712,7 @@ def listen(args):
         notes = c.piece(i)
         n_frames = int(min(c.length_ms[i], args.seconds * 1000) // CODEC_MS) + 1
         notes = notes[notes['onset_ms'] < n_frames * CODEC_MS]
-        codes = encode_piece(model, notes, n_frames, device)
+        codes = encode_piece(model, piece_roller(model, c, i), n_frames, device)
         est = decode_piece(model, codes, device, threshold=args.threshold, min_gap=args.min_gap,
                            frame_threshold=args.frame_threshold)
         ref = roll_to_note_list(notes_to_roll(notes, 0, n_frames))
@@ -582,12 +740,12 @@ def evaluate(args):
     rows = []  # [pieces, combos, 3 metrics, P/R/F]
     for i in ids:
         n_frames = int(c.length_ms[i] // CODEC_MS) + 1
-        codes = encode_piece(model, c.piece(i), n_frames, device)
-        on_p, fr_p, vel = decode_probs(model, codes, device)
-        ref = roll_to_note_list(notes_to_roll(c.piece(i), 0, n_frames))
+        codes = encode_piece(model, piece_roller(model, c, i), n_frames, device)
+        probs = decode_probs(model, codes, device)
+        ref = roll_to_note_list(notes_to_roll(c.piece(i), 0, n_frames))  # pedal-folded, for every codec version
         row = []
         for th, g in combos:
-            est = outputs_to_notes(on_p, fr_p, vel, th, g, args.frame_threshold)
+            est = model.readout(probs, th, g, args.frame_threshold)
             row.append([note_f1(ref, est, **kw) for kw in ({}, {'with_offset': True}, {'with_velocity': True})])
         rows.append(row)
         print(f'piece {i}: {len(ref)} notes, note F1 ' + ' '.join(f'{x[0][2]:.4f}' for x in row), flush=True)
@@ -632,7 +790,8 @@ def export(args):
     out = np.lib.format.open_memmap(args.data + '.midi_codes.npy', mode='w+', dtype=np.int16,
                                     shape=(int(length.sum()), model.hparams.n_q))
     for i in range(len(c)):
-        out[start[i]:start[i] + length[i]] = encode_piece(model, c.piece(i), int(length[i]) * model.stride, device)
+        out[start[i]:start[i] + length[i]] = encode_piece(model, piece_roller(model, c, i), int(length[i]) * model.stride,
+                                                          device)
         if i % 50 == 0:
             print(f'{i}/{len(c)}', flush=True)
     out.flush()
@@ -652,6 +811,9 @@ def main():
     t.add_argument('--n_codes', type=int, default=1024)
     t.add_argument('--stride', type=int, default=1,
                    help='20 ms roll frames per code frame (1, 2, 4, 8, 16); 4 = a code frame every 80 ms')
+    t.add_argument('--roll_version', type=int, default=1, choices=[1, 2],
+                   help='1: onset/pedal-extended frame/velocity over 88 keys; 2: soft onset/offset, key-down frame, '
+                        'velocity over 88 keys + a pedal row (needs a corpus built with key releases)')
     t.add_argument('--q_dropout', type=float, default=0.0,
                    help="share of training batches that use only the first U[min_q, n_q] codebooks (EnCodec's quantizer dropout)")
     t.add_argument('--min_q', type=int, default=None, help='fewest codebooks under --q_dropout (default n_q / 2)')
