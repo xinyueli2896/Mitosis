@@ -28,6 +28,7 @@
 # Knobs: DRIVE, ARIA_FILES, MIX_FRAC (0.2), STRIDE (4), N_Q (8),
 #   CODEC_STEPS (120000), CODEC_BATCH (32), AR_FRAMES (3000), AR_BATCH (8), AR_STEPS (60000; ~20 h on an L4),
 #   WANDB (0), CODEC_RUN (rvq_aria_pop909_q8_s4), AR_RUN (ar_cp1_<CODEC_RUN minus rvq_>),
+#   ar_listen: AR_PROMPT (10), AR_SECONDS (30), N_LISTEN (4), TEMP (1.0), TOP_K (250)
 #   AR_MIRROR (1: while watching, sync the AR run's checkpoints (last + top-3 by val_loss,
 #   ~1.5 GB each) to $DRIVE/ckpt_ar/<run> every MIRROR_MIN (60) minutes, so a new runtime
 #   resumes from last.ckpt; 0: keep them on the runtime's disk only)
@@ -186,6 +187,34 @@ listen)
             && ffmpeg -loglevel error -y -i /tmp/x.wav -b:a 192k "${m%.mid}.mp3"
     done
     echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -40
+    ;;
+ar_listen)  # AR samples: continuations of held-out pieces (prompt AR_PROMPT s, AR_SECONDS s in all) + unconditional
+    pin="$DRIVE/ckpt_ar/$AR_RUN/codec.txt"; C=$(cat "$pin")
+    A=$(ls "ckpt/$AR_RUN"/*step=*.ckpt "$DRIVE/ckpt_ar/$AR_RUN"/*step=*.ckpt 2>/dev/null \
+        | awk -F'val_loss=' '{print $2" "$0}' | sort -n | head -1 | cut -d' ' -f2-)
+    echo "AR $A"; echo "codec $C"
+    J="${C%.ckpt}.eval_maestro_val_midi.json"
+    read TH GAP < <(python -c "import json,os;d=json.load(open('$J')) if os.path.exists('$J') else {};print(d.get('threshold',0.8),d.get('min_gap',2))")
+    echo "read-out: threshold $TH, min_gap $GAP"
+    command -v fluidsynth >/dev/null || { apt-get -qq update && apt-get -qq install -y fluidsynth fluid-soundfont-gm >/dev/null; }
+    OUT="$DRIVE/listen/$AR_RUN"
+    # maestro_val_midi is held out whole; aria_colab and pop909_midi give their val pieces (i % 10 == 1). The AR
+    # trained on aria_colab's train split only, but on ALL of pop909_midi (it was the mixed-in corpus)
+    for c in maestro_val_midi:all aria_colab:val pop909_midi:val; do
+        python midi_ar.py sample --ckpt "$A" --codec "$C" --data "data/${c%%:*}" --split "${c##*:}" \
+            --out "$OUT/${c%%:*}" --n "${N_LISTEN:-4}" --seconds "${AR_SECONDS:-30}" \
+            --prompt_seconds "${AR_PROMPT:-10}" --temperature "${TEMP:-1.0}" --top_k "${TOP_K:-250}" \
+            --threshold "$TH" --min_gap "$GAP" 2>&1 | grep -E 'notes$|Error|error'
+    done
+    python midi_ar.py sample --ckpt "$A" --codec "$C" --out "$OUT/unconditional" --n "${N_LISTEN:-4}" \
+        --seconds "${AR_SECONDS:-30}" --temperature "${TEMP:-1.0}" --top_k "${TOP_K:-250}" \
+        --threshold "$TH" --min_gap "$GAP" 2>&1 | grep -E 'notes$|Error|error'
+    for m in "$OUT"/*/*.mid; do
+        [[ -f "${m%.mid}.mp3" ]] && continue
+        fluidsynth -ni -q -g 0.8 -r 44100 -F /tmp/x.wav /usr/share/sounds/sf2/FluidR3_GM.sf2 "$m" >/dev/null 2>&1 \
+            && ffmpeg -loglevel error -y -i /tmp/x.wav -b:a 192k "${m%.mid}.mp3"
+    done
+    echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -60
     ;;
 mirror)  # mirror loop on its own (e.g. from the Colab terminal, next to a watch cell already running)
     while pgrep -f 'midi_ar.py train' >/dev/null; do mirror_ar; sleep $(( ${MIRROR_MIN:-60} * 60 )); done

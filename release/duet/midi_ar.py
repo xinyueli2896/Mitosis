@@ -390,7 +390,13 @@ def sample(args):
     P = int(args.prompt_seconds * 1000 / CODEC_MS) // st * st  # prompt, roll frames
     c = Corpus(args.data) if P else None
     rng = np.random.default_rng(args.seed)
-    ids = rng.permutation(np.flatnonzero(c.length_ms >= (P + 100) * CODEC_MS))[:args.n] if P else range(args.n)
+    if P:  # prompts from the pieces of --split (the same index rule as RollDataset: val = i % 10 == 1)
+        i_all = np.arange(len(c))
+        sel = {'all': np.ones(len(c), bool), 'train': i_all % 10 > 1, 'val': i_all % 10 == 1,
+               'test': i_all % 10 == 0}[args.split]
+        ids = rng.permutation(np.flatnonzero((c.length_ms >= (P + 100) * CODEC_MS) & sel))[:args.n]
+    else:
+        ids = range(args.n)
     ctx = model.hparams.context
     for n, i in enumerate(ids):
         prompt = None
@@ -449,6 +455,8 @@ def main():
     s.add_argument('--n', type=int, default=8)
     s.add_argument('--seconds', type=float, default=30.0, help='length of each sample, prompt included')
     s.add_argument('--prompt_seconds', type=float, default=0.0, help='0: unconditional')
+    s.add_argument('--split', choices=['all', 'train', 'val', 'test'], default='all',
+                   help='which pieces of --data give prompts (val: the pieces training held out, i %% 10 == 1)')
     s.add_argument('--temperature', type=float, default=1.0)
     s.add_argument('--top_k', type=int, default=250)
     s.add_argument('--seed', type=int, default=0)
