@@ -70,7 +70,7 @@ export PYTHONPATH="$PWD/transformers_roformer_moe/src:$PWD"
 
 best_codec() {  # the saved codec checkpoint with the lowest val_loss (read from the TensorBoard logs)
     python - "ckpt/$CODEC_RUN" "tb_logs/$CODEC_RUN" <<'PY'
-import glob, re, sys, torch
+import glob, re, sys
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 vl = {}
 for f in sorted(glob.glob(sys.argv[2] + '/version_*/events*')):
@@ -80,7 +80,8 @@ for f in sorted(glob.glob(sys.argv[2] + '/version_*/events*')):
 rows = []
 for c in glob.glob(sys.argv[1] + '/*.ckpt'):
     m = re.search(r'step=(\d+)', c)
-    step = int(m.group(1)) if m else torch.load(c, map_location='cpu', weights_only=False)['global_step']
+    if not m: continue  # last.ckpt: its global_step can be stale (a lagging Drive copy), so it is never picked
+    step = int(m.group(1))
     if step in vl: rows.append((vl[step], step, c))
 for v, step, c in sorted(rows):
     print(f'  val_loss {v:.4f}  step {step}  {c}', file=sys.stderr)
@@ -124,7 +125,12 @@ codec)
     echo "codec training in the background (pid $!), log $DRIVE/logs/codec.log"
     ;;
 ar)
-    C=$(best_codec)
+    # the codec an AR run tokenizes with is fixed for the run's life: pinned in $DRIVE/ckpt_ar/<run>/codec.txt on
+    # first start (CODEC_CKPT overrides the pick), so a resume on a new runtime can never swap codecs
+    mkdir -p "$DRIVE/ckpt_ar/$AR_RUN"
+    pin="$DRIVE/ckpt_ar/$AR_RUN/codec.txt"
+    if [[ -f "$pin" ]]; then C=$(cat "$pin"); else C=${CODEC_CKPT:-$(best_codec)}; echo "$C" > "$pin"; fi
+    [[ -f "$C" ]] || { echo "codec $C (pinned in $pin) not found" >&2; exit 1; }
     echo "codec $C"
     mkdir -p "ckpt/$AR_RUN"
     if [[ ! -f "ckpt/$AR_RUN/last.ckpt" && -f "$DRIVE/ckpt_ar/$AR_RUN/last.ckpt" ]]; then
