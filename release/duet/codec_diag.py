@@ -46,6 +46,43 @@ def match(ref, est, tol=ONSET_TOL):
     return m
 
 
+def peak_notes(onset_p, frame_p, vel_bin, threshold, win=2, frame_threshold=0.5):
+    """Like outputs_to_notes, but an onset is a local maximum of onset_p over +-win frames on its key
+    (one onset per peak, however wide), so a lower threshold does not read a smeared onset twice."""
+    from scipy.ndimage import maximum_filter1d
+    peak = (onset_p >= threshold) & (onset_p >= maximum_filter1d(onset_p, 2 * win + 1, axis=1))
+    peak[:, 1:] &= ~peak[:, :-1]  # a flat-topped peak is one onset
+    act = frame_p > frame_threshold
+    T = onset_p.shape[1]
+    notes = []
+    for k, t in zip(*np.nonzero(peak)):
+        nxt = np.flatnonzero(peak[k, t + 1:])
+        stop = t + 1 + (nxt[0] if len(nxt) else T - t - 1)
+        off = np.flatnonzero(~act[k, t + 1:stop])
+        e = t + 1 + (off[0] if len(off) else stop - t - 1)
+        notes.append((int(t), int(max(e, t + 1)), int(k), int(vel_bin[k, t]) * 8 + 4))
+    return notes
+
+
+def readout_sweep(cache, ths=(0.3, 0.4, 0.5, 0.6, 0.7, 0.8), fths=(0.3, 0.5)):
+    """Pooled P/R/F1 of peak-picking readout over (onset threshold, frame threshold), plus onset+offset F1."""
+    rows = []
+    for th in ths:
+        for fth in fths:
+            tp = ne = nr = tpo = 0
+            for ref, (on_p, fr_p, vel) in cache:
+                est = peak_notes(on_p, fr_p, vel, th, frame_threshold=fth)
+                m = match(ref, est)
+                tp += len(m); ne += len(est); nr += len(ref)
+                tpo += sum(abs(est[j][1] - ref[i][1]) <= max(ONSET_TOL, 0.2 * (ref[i][1] - ref[i][0])) for i, j in m.items())
+            P, R = tp / max(1, ne), tp / max(1, nr)
+            Po, Ro = tpo / max(1, ne), tpo / max(1, nr)
+            rows.append({'threshold': th, 'frame_threshold': fth, 'precision': round(P, 4), 'recall': round(R, 4),
+                         'f1': round(2 * P * R / max(1e-9, P + R), 4), 'f1_offset': round(2 * Po * Ro / max(1e-9, Po + Ro), 4)})
+            print('peak readout', rows[-1], flush=True)
+    return rows
+
+
 def bin_of(x, edges):
     for k, e in enumerate(edges):
         if x < e:
@@ -75,6 +112,7 @@ def main():
     ap.add_argument('--threshold', type=float, default=None, help='default: from the eval json, else 0.5')
     ap.add_argument('--min_gap', type=int, default=None)
     ap.add_argument('--out', default=None)
+    ap.add_argument('--sweep', type=int, default=1, help='also sweep a peak-picking readout (keeps probs in RAM)')
     a = ap.parse_args()
     ev = a.ckpt.rsplit('.', 1)[0] + '.eval_maestro_val_midi.json'
     cfg = json.load(open(ev)) if os.path.isfile(ev) else {}
@@ -95,6 +133,8 @@ def main():
     spur = Counter()
     off_err, off_err_long, vel_err = [], [], []
     piece_rows = []
+    cache = []
+    tpo = 0
     for i in ids:
         n_frames = int(c.length_ms[i] // CODEC_MS) + 1
         roll = notes_to_roll(c.piece(i), 0, n_frames)
@@ -103,6 +143,9 @@ def main():
         on_p, fr_p, vel = decode_probs(model, codes, device)
         est = outputs_to_notes(on_p, fr_p, vel, th, gap)
         m = match(ref, est)
+        tpo += sum(abs(est[j][1] - ref[i_][1]) <= max(ONSET_TOL, 0.2 * (ref[i_][1] - ref[i_][0])) for i_, j in m.items())
+        if a.sweep:
+            cache.append((ref, (on_p.astype(np.float16), fr_p.astype(np.float16), vel.astype(np.int8))))
         on_t = np.array([r[0] for r in ref])
         on_sorted = np.sort(on_t)
         frame_on = roll[1] > 0
@@ -156,6 +199,7 @@ def main():
     nm = tot['ref'] - tot['tp']
     res = {'ckpt': a.ckpt, 'data': a.data, 'split': a.split, 'pieces': len(ids), 'threshold': th, 'min_gap': gap,
            'precision': round(P, 4), 'recall': round(R, 4), 'f1': round(2 * P * R / (P + R), 4),
+           'f1_offset': round(2 * (tpo / tot['est']) * (tpo / tot['ref']) / max(1e-9, tpo / tot['est'] + tpo / tot['ref']), 4),
            'ref_notes': tot['ref'], 'missed': nm, 'spurious': tot['est'] - tot['tp'],
            'missed_by_cause': {k: [v, round(v / max(1, nm), 3)] for k, v in miss_cause.items()},
            'spurious_by_kind': {k: [v, round(v / max(1, tot['est'] - tot['tp']), 3)] for k, v in spur.items()},
@@ -176,8 +220,12 @@ def main():
     res['velocity_bin_err'] = {'exact': round(float(np.mean(ve == 0)), 3), 'within_1': round(float(np.mean(ve <= 1)), 3)}
     pr = np.array([r[2] for r in piece_rows]), np.array([r[5] for r in piece_rows])
     res['corr_density_f1'] = round(float(np.corrcoef(*pr)[0, 1]), 3) if len(piece_rows) > 2 else None
+    if a.sweep:
+        res['peak_readout_sweep'] = readout_sweep([(r, tuple(x.astype(np.float32) for x in p)) for r, p in cache])
+        b = max(res['peak_readout_sweep'], key=lambda x: x['f1'])
+        res['peak_readout_best'] = b
     res['pieces_detail'] = piece_rows
-    print(json.dumps({k: v for k, v in res.items() if k != 'pieces_detail'}, indent=1))
+    print(json.dumps({k: v for k, v in res.items() if k not in ('pieces_detail', 'peak_readout_sweep')}, indent=1))
     out = a.out or a.ckpt.rsplit('.', 1)[0] + f'.diag_{os.path.basename(a.data)}_{a.split}.json'
     with open(out, 'w') as f:
         json.dump(res, f, indent=1)
