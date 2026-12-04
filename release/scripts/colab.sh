@@ -28,9 +28,9 @@
 # Knobs: DRIVE, ARIA_FILES, MIX_FRAC (0.2), STRIDE (4), N_Q (8),
 #   CODEC_STEPS (120000), CODEC_BATCH (32), AR_FRAMES (3000), AR_BATCH (8),
 #   WANDB (0), CODEC_RUN (rvq_aria_pop909_q8_s4), AR_RUN (ar_cp1_<CODEC_RUN minus rvq_>),
-#   AR_MIRROR (0: AR checkpoints stay on the runtime's disk only; 1: copy last.ckpt to
-#   $DRIVE/ckpt_ar/<run> every MIRROR_MIN (60) minutes while watching, ~1.5 GB, so a new
-#   runtime resumes from it)
+#   AR_MIRROR (1: while watching, sync the AR run's checkpoints (last + top-3 by val_loss,
+#   ~1.5 GB each) to $DRIVE/ckpt_ar/<run> every MIRROR_MIN (60) minutes, so a new runtime
+#   resumes from last.ckpt; 0: keep them on the runtime's disk only)
 #
 # Codec checkpoints live on Drive (ckpt/<codec run> links to $DRIVE/ckpt/<run>); AR
 # checkpoints (~1.5 GB each with optimizer state) are written to the local disk.
@@ -52,11 +52,19 @@ for d in "$DRIVE"/ckpt/*/; do [[ -d "$d" && ! -e "ckpt/$(basename "$d")" ]] && l
 for d in tb_logs logs_csv; do [[ -e $d ]] || ln -s "$DRIVE/logs" $d; done
 CODEC_RUN="${CODEC_RUN:-rvq_aria_pop909_q8_s4}"
 AR_RUN="${AR_RUN:-ar_cp1_${CODEC_RUN#rvq_}}"
-mirror_ar() {  # last.ckpt of the AR run -> Drive, if newer (via a temp name, so a cut copy never replaces a good one)
-    local src="ckpt/$AR_RUN/last.ckpt" dst="$DRIVE/ckpt_ar/$AR_RUN/last.ckpt"
-    [[ "${AR_MIRROR:-0}" == 1 && -f "$src" ]] || return 0
-    [[ -f "$dst" && ! "$src" -nt "$dst" ]] && return 0
-    mkdir -p "$(dirname "$dst")" && cp "$src" "$dst.tmp" && mv "$dst.tmp" "$dst" && echo "mirrored $src to Drive"
+mirror_ar() {  # sync the AR run's checkpoints to Drive (via a temp name, so a cut copy never replaces a good one)
+    [[ "${AR_MIRROR:-1}" == 1 && -d "ckpt/$AR_RUN" ]] || return 0
+    local dst="$DRIVE/ckpt_ar/$AR_RUN" f
+    mkdir -p "$dst"
+    for f in "ckpt/$AR_RUN"/*.ckpt; do
+        [[ -f "$f" ]] || continue
+        [[ -f "$dst/${f##*/}" && ! "$f" -nt "$dst/${f##*/}" ]] && continue
+        cp "$f" "$dst/${f##*/}.tmp" && mv "$dst/${f##*/}.tmp" "$dst/${f##*/}" && echo "mirrored $f to Drive"
+    done
+    for f in "$dst"/*.ckpt; do  # top-k checkpoints the trainer has since dropped
+        [[ -f "$f" && ! -e "ckpt/$AR_RUN/${f##*/}" ]] && rm -f "$f" && echo "dropped ${f##*/} from Drive"
+    done
+    return 0
 }
 export PYTHONPATH="$PWD/transformers_roformer_moe/src:$PWD"
 
@@ -169,6 +177,10 @@ listen)
             && ffmpeg -loglevel error -y -i /tmp/x.wav -b:a 192k "${m%.mid}.mp3"
     done
     echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -40
+    ;;
+mirror)  # mirror loop on its own (e.g. from the Colab terminal, next to a watch cell already running)
+    while pgrep -f 'midi_ar.py train' >/dev/null; do mirror_ar; sleep $(( ${MIRROR_MIN:-60} * 60 )); done
+    mirror_ar
     ;;
 watch)
     sleep 60; last_mirror=$(date +%s)
