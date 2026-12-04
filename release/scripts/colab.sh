@@ -13,6 +13,7 @@
 #   bash scripts/colab.sh listen   # best codec ckpt: threshold sweep on MAESTRO val, then
 #                                  # N_LISTEN (4) pieces x LISTEN_SECONDS (30) of each corpus,
 #                                  # original and reconstruction as MIDI + mp3 in $DRIVE/listen
+#   bash scripts/colab.sh codec_diag  # error breakdown of the AR's pinned codec (codec_diag.py)
 #   bash scripts/colab.sh resume codec|ar   # data + that stage + watch, for a fresh runtime
 #
 # Checkpoints, logs and built corpora live in $DRIVE (default
@@ -215,6 +216,14 @@ ar_listen)  # AR samples: continuations of held-out pieces (prompt AR_PROMPT s, 
             && ffmpeg -loglevel error -y -i /tmp/x.wav -b:a 192k "${m%.mid}.mp3"
     done
     echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -60
+    ;;
+codec_diag)  # where the pinned AR codec loses notes: MAESTRO val + Aria val error breakdown, json in $DRIVE/listen/$CODEC_RUN
+    C=$(cat "$DRIVE/ckpt_ar/$AR_RUN/codec.txt")
+    mkdir -p "$DRIVE/listen/$CODEC_RUN"
+    for spec in maestro_val_midi:all aria_colab:val; do
+        python codec_diag.py --ckpt "$C" --data "data/${spec%%:*}" --split "${spec##*:}" --pieces "${DIAG_PIECES:-30}" \
+            --out "$DRIVE/listen/$CODEC_RUN/diag_${spec%%:*}_${spec##*:}.json" 2>&1 | grep -v Warning
+    done
     ;;
 mirror)  # mirror loop on its own (e.g. from the Colab terminal, next to a watch cell already running)
     while pgrep -f 'midi_ar.py train' >/dev/null; do mirror_ar; sleep $(( ${MIRROR_MIN:-60} * 60 )); done
