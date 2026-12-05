@@ -189,6 +189,13 @@ def load_model(ckpt_path, model_size='large', with_velocity=False,
             global_joint_attn = int(sd_tmp[k].item())
             break
     print(f'[load_model] global_joint_attn={global_joint_attn}')
+    # Two-backbone Duet (duet_experts): per-stream local modules and
+    # LayerNorms are real parameters, so their keys are the flags. Built
+    # without them, strict=False would drop the chord stream's copies and
+    # decode both streams with the melody expert's local model.
+    dual_local = any(k.startswith('local_encoder_c.') for k in state_dict_keys)
+    stream_ln = any('.ln_attn.ln_c.' in k for k in state_dict_keys)
+    print(f'[load_model] dual_local={dual_local} stream_ln={stream_ln}')
     # no_query: trained without draft / query slots -> AR rows only
     no_query = False
     for k in state_dict_keys:
@@ -265,6 +272,8 @@ def load_model(ckpt_path, model_size='large', with_velocity=False,
         hold_tokens=hold_tokens,
         joint_frame=joint_frame,
         global_joint_attn=global_joint_attn,
+        dual_local=dual_local,
+        stream_ln=stream_ln,
         no_query=no_query,
         moe_modality_bias=moe_modality_bias,
         moe_modality_gates=moe_modality_gates,
@@ -343,11 +352,12 @@ def _token_confidences(model, h_pred, tokens, type_id):
     sos = torch.full((B, 1), model.tokenizer.sos_token, dtype=torch.long,
                      device=device)
     x = torch.cat([sos, tokens], dim=1)                      # [B, S+1]
-    word = model.local_embedding(x)
+    two = getattr(model, 'dual_local', False) and int(type_id) == 1
+    word = (model.local_embedding_c if two else model.local_embedding)(x)
     type_emb = model.token_type_embeddings(
         torch.full((B, S + 1), type_id, dtype=torch.long, device=device))
     emb = (word + type_emb)[:, :-1]                          # [B, S, H]
-    logits = model.local_decode(h_pred, emb)                 # [B, S, V]
+    logits = model.local_decode(h_pred, emb, modality=int(type_id))  # [B, S, V]
     probs = torch.softmax(logits.float(), dim=-1)
     conf = probs.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
     conf = torch.where(tokens == model.tokenizer.pad_token,

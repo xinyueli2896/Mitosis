@@ -120,6 +120,10 @@ system_id() {
         duet_v2mix)    echo A3v2m ;;
         duet_prevk0)   echo A3fK0 ;;
         duet_prevr3)   echo A3fr3 ;;
+        duet_experts)  echo A3exp ;;
+        duet_experts_frozen) echo A3expfz ;;
+        expert_mel)    echo Xmel ;;      # training only: duet_experts' stream experts
+        expert_chord)  echo Xchord ;;
         dense)         echo D1 ;;
         no_draft)      echo A1 ;;
         ss_finetuned)  echo S1 ;;
@@ -138,8 +142,19 @@ JFMG15_SWEEP="duet_jfmg15s8 duet_jfmg15rnd duet_jfmg15s8rnd duet_jfmg15R2 duet_j
 # two of the retrains (duet_prevmix, duet_v2mix) and duet_prev's AR
 # heads alone (duet_prevk0) and its refine run 3 rounds (duet_prevr3).
 # Scored when complete, kept out of Table 1 and Figure 2.
-DUET_VARIANTS="duet_v2 duet_v2c48 duet_prev duet_v3 duet_joint duet_jointmix duet_k0 duet_bestar duet_prevmix duet_v2mix duet_prevk0 duet_prevr3 duet_v3r duet_v3rk0 duet_v3rr3 duet_v3h duet_v3o duet_jf duet_jfr duet_jfm duet_v3g duet_jfmg duet_v3g15 duet_v3g2 duet_jfmg15 duet_jfmg2 $JFMG15_SWEEP duet_jfme duet_jfmeg duet_jfmeg15 duet_jfmeg15ne duet_jfms duet_jfms15 duet_jfmssolo duet_diffusion duet_diffusion_cfg15 duet_diffusion_cfg15_confident duet_diffusion_joint duet_diffusion_joint_cfg15 duet_diffusion_gatedjoint duet_diffusion_gatedjoint_cfg15 duet_diffusion_gatedjoint_noquery duet_diffusion_gatedjoint_noquery_cfg15 duet_jfmg_gatedjoint duet_jfmg_gatedjoint_cfg15"
+DUET_VARIANTS="duet_experts duet_experts_frozen duet_v2 duet_v2c48 duet_prev duet_v3 duet_joint duet_jointmix duet_k0 duet_bestar duet_prevmix duet_v2mix duet_prevk0 duet_prevr3 duet_v3r duet_v3rk0 duet_v3rr3 duet_v3h duet_v3o duet_jf duet_jfr duet_jfm duet_v3g duet_jfmg duet_v3g15 duet_v3g2 duet_jfmg15 duet_jfmg2 $JFMG15_SWEEP duet_jfme duet_jfmeg duet_jfmeg15 duet_jfmeg15ne duet_jfms duet_jfms15 duet_jfmssolo duet_diffusion duet_diffusion_cfg15 duet_diffusion_cfg15_confident duet_diffusion_joint duet_diffusion_joint_cfg15 duet_diffusion_gatedjoint duet_diffusion_gatedjoint_cfg15 duet_diffusion_gatedjoint_noquery duet_diffusion_gatedjoint_noquery_cfg15 duet_jfmg_gatedjoint duet_jfmg_gatedjoint_cfg15"
 ALL_SYSTEMS="duet duet_stale dense no_draft ss_finetuned ss_scratch wholesong amt $DUET_VARIANTS"
+
+# expert_dir mel|chord: the run directory train.sh expert_mel / expert_chord
+# wrote (its best checkpoint is picked by validation loss at load).
+expert_dir() {
+    local pat="ckpt/cp_transformer_v0.42_size1_pop909ft_expert_$1${DS_SUFFIX}_batch_*_schedule" runs
+    mapfile -t runs < <(compgen -G "$pat" || true)
+    [[ ${#runs[@]} -eq 1 ]] || {
+        echo "ERROR: expected one run matching $pat, found ${#runs[@]}." \
+             "Run 'train.sh expert_$1' or set EXPERT_$( [[ $1 == mel ]] && echo MEL || echo CHORD )=<run dir>." >&2; exit 1; }
+    echo "${runs[0]}"
+}
 
 # Number of visible GPUs (CUDA_VISIBLE_DEVICES, else what torch sees).
 n_gpus() {

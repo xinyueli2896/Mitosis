@@ -459,6 +459,29 @@ def drop_upcycle_experts(net, ratio, seed=0):
           f'{n_done} experts')
 
 
+class StreamLayerNorm(nn.Module):
+    """One LayerNorm per stream over the interleaved global sequence.
+
+    The duet's global layers run on [m_0, c_0, m_1, c_1, ..., slot_m,
+    slot_c, ...]: every even position is the melody stream and every odd
+    one the chord stream (the clean length is even, so the query slots
+    keep the parity). ln_m normalises the even positions, ln_c the odd
+    ones. Built from the layer's original LayerNorm, so both start equal
+    to it; the two-backbone init then overwrites each with its expert's.
+    """
+
+    def __init__(self, ln):
+        super().__init__()
+        self.ln_m = copy.deepcopy(ln)
+        self.ln_c = copy.deepcopy(ln)
+
+    def forward(self, h):
+        out = torch.empty_like(h)
+        out[:, 0::2] = self.ln_m(h[:, 0::2])
+        out[:, 1::2] = self.ln_c(h[:, 1::2])
+        return out
+
+
 class M2CDuetBlockDiffusion(M2CDuetBlockAttn):
     """DuetBlock with discrete-diffusion training at the query slots.
 
@@ -484,7 +507,9 @@ class M2CDuetBlockDiffusion(M2CDuetBlockAttn):
                  partner_drop_prob=0.0, jm_edit_prob=0.0,
                  jm_edit_weight=1.0, jm_separable=False, jm_diffusion=False,
                  jm_t_min=0.0, jm_t_max=1.0, global_joint_attn=False,
-                 ema_decay=0.0, moe_z_loss_weight=0.0, no_query=False, **kwargs):
+                 ema_decay=0.0, moe_z_loss_weight=0.0, no_query=False,
+                 dual_local=False, stream_ln=False, freeze_local=False,
+                 **kwargs):
         super().__init__(*args, **kwargs)
         self.diffusion_K = int(diffusion_K)
         # --- stale-snapshot drafts ---------------------------------------
@@ -1119,6 +1144,139 @@ class M2CDuetBlockDiffusion(M2CDuetBlockAttn):
                     'slot machinery; enable only one.')
             for layer in self.global_layers:
                 layer.query_block_mode = True
+        self._setup_two_backbones(dual_local, stream_ln, freeze_local)
+
+    # ------------------------------------------------------------------
+    # Two-backbone Duet (duet_experts, 2026-12-05). See the class
+    # docstring of StreamLayerNorm and init_pretrained_into_duet_experts.py.
+    # ------------------------------------------------------------------
+    _LOCAL_NAMES = ('local_embedding', 'local_encoder', 'local_decoder',
+                    'final_decoder')
+
+    def _setup_two_backbones(self, dual_local, stream_ln, freeze_local):
+        """Per-stream copies of everything the paper's Duet shares between
+        its two streams, so each stream can start from a DIFFERENT
+        pretrained model (the melody expert and the chord expert).
+
+        The paper's Duet already keeps per-stream Q/K/V/O, cross and frame
+        gates, SOS offsets and MoE routers. What it shares are the
+        per-token modules outside the attention:
+
+          dual_local  the local (within-frame) model: token embedding,
+                      local encoder, local decoder and output layer. The
+                      melody stream keeps the original names; the chord
+                      stream gets *_c copies. Every frame is encoded and
+                      decoded by its own stream's copy.
+          stream_ln   the two LayerNorms of every global layer, split into
+                      ln_m / ln_c (StreamLayerNorm). In the interleaved
+                      layout every even position is melody and every odd
+                      one chord (clean rows and query slots alike, since
+                      the clean length is even), so the split is by parity.
+
+        The expert pool stays one shared pool with per-stream routers; the
+        init script fills half of it from each expert and gives each
+        router a learnable prior towards its own half.
+
+        freeze_local: freeze both streams' local modules (requires_grad
+        False), for the frozen-vs-trainable ablation.
+        """
+        self.dual_local = bool(dual_local)
+        self.stream_ln = bool(stream_ln)
+        self.register_buffer('dual_local_flag',
+                             torch.tensor(int(self.dual_local)))
+        self.register_buffer('stream_ln_flag',
+                             torch.tensor(int(self.stream_ln)))
+        if self.dual_local:
+            bad = [n for n, on in (
+                ('joint_frame', bool(self.joint_frame)),
+                ('hold_tokens', bool(self.hold_tokens)),
+                ('token_level_mask', bool(self.token_level_mask)),
+                ('with_velocity', bool(self.with_velocity))) if on]
+            if bad:
+                raise ValueError(f'dual_local is not wired for {bad}')
+            for name in self._LOCAL_NAMES:
+                setattr(self, name + '_c', copy.deepcopy(getattr(self, name)))
+        if self.stream_ln:
+            for layer in self.global_layers:
+                layer.ln_attn = StreamLayerNorm(layer.ln_attn)
+                layer.ln_ffn = StreamLayerNorm(layer.ln_ffn)
+        self.freeze_local = bool(freeze_local)
+        if self.freeze_local:
+            names = list(self._LOCAL_NAMES)
+            if self.dual_local:
+                names += [n + '_c' for n in self._LOCAL_NAMES]
+            for name in names:
+                for p in getattr(self, name).parameters():
+                    p.requires_grad = False
+
+    def _swap_local(self):
+        """Exchange the melody and chord local modules in place (twice =
+        identity). Swapping both dict entries keeps every parameter
+        registered under one name at all times."""
+        m = self._modules
+        for name in self._LOCAL_NAMES:
+            m[name], m[name + '_c'] = m[name + '_c'], m[name]
+
+    def _with_stream(self, stream, fn, *args, **kwargs):
+        if not getattr(self, 'dual_local', False) or int(stream) == 0:
+            return fn(*args, **kwargs)
+        self._swap_local()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self._swap_local()
+
+    def local_encode(self, x, token_type_ids):
+        if not getattr(self, 'dual_local', False):
+            return super().local_encode(x, token_type_ids)
+        B, S, sub = x.shape
+        tti = token_type_ids.reshape(B * S, -1)
+        mod = tti[:, 0]
+        xf = x.reshape(B * S, 1, sub)
+        h_out = emb_out = None
+        for stream in (0, 1):
+            idx = (mod == stream).nonzero(as_tuple=False).squeeze(-1)
+            if idx.numel() == 0:
+                continue
+            h_s, emb_s = self._with_stream(
+                stream, super().local_encode, xf[idx],
+                tti[idx].unsqueeze(1))
+            if h_out is None:
+                h_out = h_s.new_zeros((B * S,) + tuple(h_s.shape[1:]))
+                emb_out = emb_s.new_zeros((B * S,) + tuple(emb_s.shape[1:]))
+            h_out[idx] = h_s
+            emb_out[idx] = emb_s
+        return h_out, emb_out
+
+    def local_decode(self, h, emb, modality=None):
+        """modality: None = rows alternate melody/chord (r % 2), the
+        layout of every call in forward (B x 2T clean rows, B x 2Q slot
+        rows); an int = all rows one stream; or a LongTensor per row."""
+        if not getattr(self, 'dual_local', False):
+            return super().local_decode(h, emb)
+        n = emb.shape[0]
+        h = h.reshape(n, -1)
+        if modality is None:
+            mod = torch.arange(n, device=emb.device) % 2
+        elif isinstance(modality, int):
+            return self._with_stream(modality, super().local_decode, h, emb)
+        else:
+            mod = modality.to(emb.device).reshape(n)
+        out = None
+        for stream in (0, 1):
+            idx = (mod == stream).nonzero(as_tuple=False).squeeze(-1)
+            if idx.numel() == 0:
+                continue
+            o = self._with_stream(stream, super().local_decode,
+                                  h[idx], emb[idx])
+            if out is None:
+                out = o.new_zeros((n,) + tuple(o.shape[1:]))
+            out[idx] = o
+        return out
+
+    def local_sampling(self, h, *args, token_type_id=1, **kwargs):
+        return self._with_stream(token_type_id, super().local_sampling, h,
+                                 *args, token_type_id=token_type_id, **kwargs)
 
     @property
     def slot_rope_aligned(self):
@@ -3397,6 +3555,16 @@ if __name__ == '__main__':
                              'validation and saved as ema_state_dict, which '
                              'the decode loads (A3_EMA=0 to decode the live '
                              'weights); 0 = off')
+    parser.add_argument('--dual_local', type=int, default=0,
+                        help='1 = per-stream local embedding / encoder / '
+                             'decoder / output layer (the two-backbone '
+                             'Duet, duet_experts); 0 = shared, as the paper')
+    parser.add_argument('--stream_ln', type=int, default=0,
+                        help='1 = per-stream LayerNorms in every global '
+                             'layer (two-backbone Duet)')
+    parser.add_argument('--freeze_local', type=int, default=0,
+                        help='1 = freeze the local modules of both streams '
+                             '(frozen-vs-trainable ablation)')
     parser.add_argument('--no_query', type=int, default=0,
                         help='1 = no draft / query slots: train and decode '
                              'the AR rows only (needs --joint_frame masked)')
@@ -3702,6 +3870,9 @@ if __name__ == '__main__':
         ema_decay=args.ema_decay,
         moe_z_loss_weight=args.moe_z_loss_weight,
         no_query=bool(args.no_query),
+        dual_local=bool(args.dual_local),
+        stream_ln=bool(args.stream_ln),
+        freeze_local=bool(args.freeze_local),
         agree_head=bool(args.agree_head),
         cross_lora_rank=args.cross_lora_rank,
         moe_expert_lora_rank=args.moe_expert_lora_rank,
@@ -4014,6 +4185,17 @@ if __name__ == '__main__':
                 if n_remap:
                     print(f'[init] moe_modality_gates: seeded {n_remap} '
                           f'gate_m/gate_c weights from shared gate.weight')
+            # Two-backbone Duet: the warm start must match the CLI's
+            # layout exactly, since strict=False would otherwise drop the
+            # chord stream's local modules or LayerNorms without a word.
+            has_dual = any(k.startswith('local_encoder_c.') for k in sd)
+            has_sln = any('.ln_attn.ln_c.' in k for k in sd)
+            if has_dual != net.dual_local or has_sln != net.stream_ln:
+                raise SystemExit(
+                    f'[init] {args.checkpoint_path} has dual_local={has_dual} '
+                    f'stream_ln={has_sln}, but this run was built with '
+                    f'--dual_local {int(net.dual_local)} --stream_ln '
+                    f'{int(net.stream_ln)}. Use the matching init.')
             missing, unexpected = net.load_state_dict(sd, strict=False)
             if missing:
                 # Expected: k_emb_m.weight, k_emb_c.weight (zero-init).

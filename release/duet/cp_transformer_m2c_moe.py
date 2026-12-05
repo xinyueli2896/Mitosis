@@ -443,7 +443,9 @@ class RoFormerSymbolicTransformer(L.LightningModule):
 
         return h[:, 0], emb[:, :-1]
 
-    def local_decode(self, h, emb):
+    def local_decode(self, h, emb, modality=None):
+        # modality is read only by models with per-stream local modules
+        # (M2CDuetBlockDiffusion dual_local); everything else ignores it.
         batch_size, subseq_len, _ = emb.shape
         # Add h as the first token of emb
         h = h.contiguous().view(batch_size, 1, -1)

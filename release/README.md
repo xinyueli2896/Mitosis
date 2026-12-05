@@ -227,6 +227,39 @@ Figure 2 leave them out; `figures/<tag>_quality_variants.tex` is Table 1
 with them added, and `results/<tag>_table_twosided.md` tests each one
 against Duet.
 
+## Variant: two different backbones (melody expert + chord expert)
+
+The paper's Duet starts both streams from copies of one pretrained
+backbone. `duet_experts` starts each stream from a different model: the
+backbone finetuned on melody only (`expert_mel`) and on chords only
+(`expert_chord`), both with `ss_finetuned`'s recipe on the duet's own cp4
+tensors (cp_transformer's split, so the held-out songs stay unseen).
+Everything else is the paper's Duet run, including its drafts
+(`SELF_COND_PROB=1.0`), its schedule and its decode (ctc_alt, T=1).
+
+What changes in the model (`--dual_local 1 --stream_ln 1`):
+
+- each stream has its own local model (token embedding, local encoder,
+  local decoder, output layer; the chord copies are `*_c`) and its own
+  two LayerNorms per global layer (`StreamLayerNorm`), so every tensor of
+  a stream comes from that stream's expert;
+- the expert pool stays one shared pool with per-stream routers: experts
+  0-1 start as the melody expert's FFN, 2-3 as the chord expert's, and a
+  learnable router bias (`moe_modality_bias`, `ROUTER_PRIOR`, default 4)
+  starts each stream on its own half, so step 0 computes each expert
+  exactly and the streams may still learn to share experts.
+
+`duet_experts_frozen` is the same run with both streams' local modules
+frozen (`--freeze_local 1`).
+
+```bash
+bash scripts/train.sh expert_mel
+bash scripts/train.sh expert_chord
+bash scripts/train.sh duet_experts            # EXPERT_MEL / EXPERT_CHORD override the expert run dirs
+bash scripts/generate.sh duet_experts         # output id A3exp
+bash scripts/evaluate.sh                      # scored as a variant, tested against A3ctcaT
+```
+
 ## Training everything on one machine
 
 `scripts/train_all.sh` trains all six systems on one multi-GPU machine

@@ -22,6 +22,10 @@
 #   bash scripts/train.sh duet_diffusion_joint       # duet_diffusion with one joint self-attention over both streams per global layer
 #   bash scripts/train.sh duet_diffusion_gatedjoint  # duet_diffusion_joint with the gates inside the softmax (closed at init)
 #   bash scripts/train.sh duet_diffusion_gatedjoint_noquery  # gatedjoint without draft / query slots: AR rows + in-frame diffusion only
+#   bash scripts/train.sh expert_mel      # the backbone finetuned on melody only (melody expert)
+#   bash scripts/train.sh expert_chord    # the backbone finetuned on chords only (chord expert)
+#   bash scripts/train.sh duet_experts    # Duet with each stream started from its own expert
+#   bash scripts/train.sh duet_experts_frozen  # duet_experts with both streams' local modules frozen
 #   bash scripts/train.sh dense           # Duet w/o MoE: one dense FFN of width 6144
 #   bash scripts/train.sh no_draft        # Duet w/o draft tokens
 #   bash scripts/train.sh ss_finetuned    # single-stream backbone, finetuned
@@ -38,7 +42,7 @@
 # Knobs (environment): MAX_LR, LR_TOTAL_STEPS, BATCH_SIZE (per GPU),
 # RUN_TAG (run-name suffix), WANDB=1 (log to Weights & Biases).
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-SYSTEM="${1:?usage: train.sh duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|dense|no_draft|ss_finetuned|ss_scratch}"
+SYSTEM="${1:?usage: train.sh duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|expert_mel|expert_chord|dense|no_draft|ss_finetuned|ss_scratch}"
 system_id "$SYSTEM" >/dev/null
 
 NGPUS="$(n_gpus)"
@@ -54,7 +58,7 @@ launch() {   # launch <script.py> args...: python on one GPU, torchrun on severa
 wandb_flag() { [[ "${WANDB:-0}" == "1" ]] && echo "$1" || echo "$2"; }
 
 case "$SYSTEM" in
-duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|dense)
+duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|dense)
     # Both Duet streams read cp4 tensors: MAX_POLYPHONY is the tokenizer's
     # budget and MELCHORD_CP selects data/${DUET_DATA}_*_cp${MELCHORD_CP}_v2.pt.
     # The checkpoint does not record it, so keep the two in step.
@@ -85,10 +89,24 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
     DRAFT=(--self_cond_prob 0.5)
     MRQL=0      # --mask_revealed_query_loss
     QP=1        # --query_pairs
+    MB=0        # --moe_modality_bias
+    TWO=()      # two-backbone flags (duet_experts)
     if [[ "$SYSTEM" != dense ]]; then
         EXPERTS=(--moe_num_experts 4 --moe_topk 2)
         ABBR=$SYSTEM; STEPS="${LR_TOTAL_STEPS:-50000}"; LIMIT_VAL=25
         case "$SYSTEM" in
+        duet_experts|duet_experts_frozen)
+            # The paper's Duet recipe, but each stream starts from its own
+            # expert (expert_mel / expert_chord) instead of a copy of one
+            # backbone: per-stream local modules and LayerNorms, half of
+            # the expert pool from each expert, and a learnable router
+            # bias towards a stream's own half (moe_modality_bias). Drafts
+            # as the submitted Duet run: SELF_COND_PROB=1.0, i.e. every
+            # unmasked slot holds the query-head argmax.
+            DRAFT=(--self_cond_prob "${SELF_COND_PROB:-1.0}")
+            MB=1
+            TWO=(--dual_local 1 --stream_ln 1)
+            [[ "$SYSTEM" == duet_experts_frozen ]] && TWO+=(--freeze_local 1) ;;
         duet_stale)
             DRAFT=(--self_cond_prob 1.0 --sc_ar_frac 1.0 --sc_ar_free_run
                    --sc_draft_temp 1.0 --stale_draft_every "${STALE_EVERY:-1000}") ;;
@@ -210,6 +228,7 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
     BATCH_SIZE="${BATCH_SIZE:-4}"
     [[ "$SYSTEM" == duet_v2c48 ]] && ABBR=duet_v2   # the task name tells the two apart
     INIT="ckpt/init/${ABBR%%_*}_init.ckpt"   # every duet_* variant starts from duet's init
+    [[ "$SYSTEM" == duet_experts* ]] && INIT="ckpt/init/duet_experts${DS_SUFFIX}_init.ckpt"   # both arms share it
     RUN_DIR="ckpt/m2c_duet_block_diffusion_v1.2_large_gnl12_${ABBR}_${TASK}${RUN_TAG:+_$RUN_TAG}_batch_$((BATCH_SIZE * NGPUS))_schedule"
     if [[ -f "$RUN_DIR/last.ckpt" ]]; then
         START="$RUN_DIR/last.ckpt"; echo "[train] resuming $START"
@@ -220,6 +239,19 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
         # duet and duet_stale share this file, and train_all.sh may start
         # them together: build it under a lock
         mkdir -p "$(dirname "$INIT")"
+        if [[ "$SYSTEM" == duet_experts* ]]; then
+            # melody stream from the melody expert, chord stream from the
+            # chord expert (train.sh expert_mel / expert_chord first);
+            # EXPERT_MEL / EXPERT_CHORD = a run dir or .ckpt to use instead
+            EM="${EXPERT_MEL:-$(expert_dir mel)}"; EC="${EXPERT_CHORD:-$(expert_dir chord)}"
+            ( flock 9
+              [[ -f "$INIT" ]] || python init_pretrained_into_duet_experts.py \
+                  --melody_expert "$EM" --chord_expert "$EC" --output "$INIT" \
+                  --model_size large --global_num_layers 12 "${EXPERTS[@]}" \
+                  --gate_init_bias -10.0 --query_loss_weight 2.0 --diffusion_K 4 \
+                  --router_prior "${ROUTER_PRIOR:-4.0}"
+            ) 9>"$INIT.lock"
+        fi
         ( flock 9
           [[ -f "$INIT" ]] || python init_pretrained_into_duet_block_diffusion.py \
               --pretrained "$BACKBONE" --output "$INIT" \
@@ -236,7 +268,7 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
         --gradient_clip_val 1.0 --aux_loss_weight 0.01 \
         --moe_monitor_every_n_steps 500 --dump_samples_dir "temp/train_samples_$ABBR$DS_SUFFIX" \
         --gate_init_bias -10.0 --query_loss_weight 2.0 "${DRAFT[@]}" \
-        --time_rope_aligned 1 --moe_modality_bias 0 --moe_modality_gates 1 \
+        --time_rope_aligned 1 --moe_modality_bias "$MB" --moe_modality_gates 1 ${TWO[@]+"${TWO[@]}"} \
         --moe_modality_hard_route 0 --token_level_mask 0 --mask_revealed_query_loss "$MRQL" \
         --query_pairs "$QP" --query_block 1 --decoy_corruption 0 \
         --decoy_mask_residual 0.25 --decoy_lag_bins 1:2,3:11,12:19 \
@@ -269,6 +301,24 @@ no_draft)
         --gate_init_bias -10.0 --fresh_schedule \
         ${RUN_TAG:+--run_tag "$RUN_TAG"} $(wandb_flag --wandb "") \
         --checkpoint_path "$INIT"
+    ;;
+expert_mel|expert_chord)
+    # The stream experts for duet_experts: the backbone finetuned on ONE
+    # stream of the duet's own training tensor (melody only, or chords
+    # only), with ss_finetuned's recipe (lr 1e-5, 2000 steps, best of
+    # validation every 25 steps). cp_transformer's split trains on songs
+    # i % 10 > 1 and validates on i % 10 == 1, both inside the duet's
+    # training split, so the held-out songs (i % 10 == 0) stay unseen.
+    STREAM=melody; [[ "$SYSTEM" == expert_chord ]] && STREAM=chord
+    DATA="data/${DUET_DATA}_${STREAM}_cp4_v2.pt"
+    need "$DATA" "Run 'prepare_data.sh train' or download the data."
+    need "$BACKBONE" "Download the pretrained backbone (scripts/download.sh)."
+    EXTRA=(--run_tag "${RUN_TAG:-$SYSTEM$DS_SUFFIX}")
+    [[ "${WANDB:-0}" == "1" ]] || EXTRA+=(--no_wandb)
+    launch finetune_pop909.py --data "$DATA" --pretrained "$BACKBONE" \
+        --batch_size "${BATCH_SIZE:-12}" --max_lr "${MAX_LR_SS:-1e-5}" \
+        --lr_total_steps "${LR_TOTAL_STEPS:-2000}" --val_check_interval 25 \
+        "${EXTRA[@]}"
     ;;
 ss_finetuned|ss_scratch)
     # The backbone as a single stream over the merged, program-tagged
