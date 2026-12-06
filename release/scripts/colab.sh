@@ -32,12 +32,13 @@
 #   CODEC_STEPS (120000), CODEC_BATCH (32), AR_FRAMES (3000), AR_BATCH (8), AR_STEPS (60000; ~20 h on an L4),
 #   WANDB (0), CODEC_RUN (rvq_aria_pop909_q8_s4), AR_RUN (ar_cp1_<CODEC_RUN minus rvq_>),
 #   ar_listen: AR_PROMPT (10), AR_SECONDS (30), N_LISTEN (4), TEMP (1.0), TOP_K (250)
-#   AR_MIRROR (1: while watching, sync the AR run's checkpoints (last + top-3 by val_loss,
-#   ~1.5 GB each) to $DRIVE/ckpt_ar/<run> every MIRROR_MIN (60) minutes, so a new runtime
-#   resumes from last.ckpt; 0: keep them on the runtime's disk only)
+#   MIRROR (1: while watching, copy the training run's best checkpoint + last.ckpt to Drive every
+#   MIRROR_MIN (60) minutes, so a new runtime resumes from last.ckpt; 0: local disk only)
 #
-# Codec checkpoints live on Drive (ckpt/<codec run> links to $DRIVE/ckpt/<run>); AR
-# checkpoints (~1.5 GB each with optimizer state) are written to the local disk.
+# Codec and AR runs being trained write checkpoints to the runtime's local disk (the top-k
+# rotation would otherwise fill Drive's Trash); finished codec runs are read from Drive via
+# ckpt/<run> -> $DRIVE/ckpt/<run>. Run `watch` (or `mirror`) while training, or the best
+# checkpoint never reaches Drive.
 #
 # 16-codebook codec with quantizer dropout (half the batches use only the first 8..16 codebooks,
 # so every prefix decodes; pick the depth from codec_diag.py --depth), then the AR on it:
@@ -50,7 +51,8 @@ STAGE="${1:?usage: colab.sh data|codec|ar|status}"
 DRIVE="${DRIVE:-/content/drive/MyDrive/sym2aud}"
 [[ -d /content/drive/MyDrive ]] || { echo "mount Google Drive first (drive.mount('/content/drive'))" >&2; exit 1; }
 mkdir -p "$DRIVE"/{ckpt,data,logs} data
-# logs straight to Drive; ckpt/ is local, with each codec run linked to its Drive folder
+# logs straight to Drive; ckpt/ is local: finished codec runs are linked to their Drive folder, the run
+# being trained gets a real local dir (local_run_dir) that mirror_all copies to Drive
 [[ -L ckpt ]] && rm ckpt
 mkdir -p ckpt "$DRIVE/ckpt_ar"
 for d in "$DRIVE"/ckpt/*/; do [[ -d "$d" && ! -e "ckpt/$(basename "$d")" ]] && ln -s "${d%/}" "ckpt/$(basename "$d")"; done
@@ -59,22 +61,44 @@ CODEC_RUN="${CODEC_RUN:-rvq_aria_pop909_q8_s4}"
 AR_RUN="${AR_RUN:-ar_cp1_${CODEC_RUN#rvq_}}"
 # CORPUS_SUFFIX=_r selects corpora rebuilt with key releases + pedal (needed by ROLL_VERSION=2 codecs)
 CS="${CORPUS_SUFFIX:-}"; ARIA="aria_colab$CS"; POP="pop909_midi$CS"; MAE="maestro_val_midi$CS"
-mirror_ar() {  # sync the AR run's checkpoints to Drive (via a temp name, so a cut copy never replaces a good one)
-    [[ "${AR_MIRROR:-1}" == 1 && -d "ckpt/$AR_RUN" ]] || return 0
-    local dst="$DRIVE/ckpt_ar/$AR_RUN" f
+# Checkpoints are written to the runtime's local disk and only the best one + last.ckpt are copied to
+# Drive: Lightning's top-k rotation deletes files, and a delete on Drive goes to Trash and keeps counting
+# against the quota (rotating straight on Drive filled it). Each mirror pass sends at most the superseded
+# best + the old last.ckpt to Trash, so MIRROR_MIN (60) bounds the churn.
+mirror_run() {  # mirror_run <local ckpt dir> <Drive dir> <max|min>: best step= checkpoint + last.ckpt
+    local src="$1" dst="$2" mode="$3" f best
+    [[ "${MIRROR:-1}" == 1 && -d "$src" && ! -L "$src" ]] || return 0
     mkdir -p "$dst"
-    for f in "ckpt/$AR_RUN"/*.ckpt; do
+    best=$(python - "$src" "$mode" <<'PY'
+import glob, re, sys
+r = [(float(m.group(1)), f) for f in glob.glob(sys.argv[1] + '/*step=*.ckpt')
+     if (m := re.search(r'=([0-9.]+)\.ckpt$', f))]
+if r: print((max if sys.argv[2] == 'max' else min)(r)[1])
+PY
+)
+    for f in $best "$src/last.ckpt"; do
         [[ -f "$f" ]] || continue
         [[ -f "$dst/${f##*/}" && ! "$f" -nt "$dst/${f##*/}" ]] && continue
         cp "$f" "$dst/${f##*/}.tmp" && mv "$dst/${f##*/}.tmp" "$dst/${f##*/}" && echo "mirrored $f to Drive"
     done
-    # top-k checkpoints the trainer has since dropped; only once this runtime has written its own step=
-    # checkpoints, so a fresh runtime (which restored just last.ckpt) never wipes the Drive copies
-    compgen -G "ckpt/$AR_RUN/*step=*.ckpt" >/dev/null || return 0
+    # a step= checkpoint this runtime no longer holds as its best; only once it has a best of its own,
+    # so a fresh runtime (which restored just last.ckpt) never wipes the Drive copy
+    [[ -n "$best" ]] || return 0
     for f in "$dst"/*step=*.ckpt; do
-        [[ -f "$f" && ! -e "ckpt/$AR_RUN/${f##*/}" ]] && rm -f "$f" && echo "dropped ${f##*/} from Drive"
+        [[ -f "$f" && "${f##*/}" != "${best##*/}" ]] && rm -f "$f" && echo "dropped ${f##*/} from Drive"
     done
     return 0
+}
+mirror_all() {
+    mirror_run "ckpt/$CODEC_RUN" "$DRIVE/ckpt/$CODEC_RUN" max
+    mirror_run "ckpt/$AR_RUN" "$DRIVE/ckpt_ar/$AR_RUN" min
+}
+local_run_dir() {  # local_run_dir <run> <Drive dir>: a real local ckpt dir, seeded with Drive's last.ckpt
+    [[ -L "ckpt/$1" ]] && rm "ckpt/$1"
+    mkdir -p "ckpt/$1" "$2"
+    if [[ ! -f "ckpt/$1/last.ckpt" && -f "$2/last.ckpt" ]]; then
+        echo "restoring $1/last.ckpt from Drive"; cp "$2/last.ckpt" "ckpt/$1/"
+    fi
 }
 export PYTHONPATH="$PWD/transformers_roformer_moe/src:$PWD"
 
@@ -135,7 +159,7 @@ data)
     df -h "$DRIVE" | tail -1
     ;;
 codec)
-    mkdir -p "$DRIVE/ckpt/$CODEC_RUN"; [[ -e "ckpt/$CODEC_RUN" ]] || ln -s "$DRIVE/ckpt/$CODEC_RUN" "ckpt/$CODEC_RUN"
+    local_run_dir "$CODEC_RUN" "$DRIVE/ckpt/$CODEC_RUN"
     nohup python midi_rvq.py train --data data/$ARIA --mix_data data/$POP --mix_frac "${MIX_FRAC:-0.2}" \
         --val_data data/$MAE --stride "${STRIDE:-4}" --n_q "${N_Q:-8}" --q_dropout "${Q_DROPOUT:-0}" --roll_version "${ROLL_VERSION:-1}" --max_steps "${CODEC_STEPS:-120000}" \
         --batch_size "${CODEC_BATCH:-32}" --workers 6 --wandb "${WANDB:-0}" --run_name "$CODEC_RUN" \
@@ -150,10 +174,7 @@ ar)
     if [[ -f "$pin" ]]; then C=$(cat "$pin"); else C=${CODEC_CKPT:-$(best_codec)}; echo "$C" > "$pin"; fi
     [[ -f "$C" ]] || { echo "codec $C (pinned in $pin) not found" >&2; exit 1; }
     echo "codec $C"
-    mkdir -p "ckpt/$AR_RUN"
-    if [[ ! -f "ckpt/$AR_RUN/last.ckpt" && -f "$DRIVE/ckpt_ar/$AR_RUN/last.ckpt" ]]; then
-        echo "restoring $AR_RUN/last.ckpt from Drive"; cp "$DRIVE/ckpt_ar/$AR_RUN/last.ckpt" "ckpt/$AR_RUN/"
-    fi
+    local_run_dir "$AR_RUN" "$DRIVE/ckpt_ar/$AR_RUN"
     nohup python midi_ar.py train --run_name "$AR_RUN" --codec "$C" --arch cp --size "${AR_SIZE:-1}" \
         --lr "${AR_LR:-1e-4}" --dropout "${AR_DROPOUT:-0.1}" ${CODEC_DEPTH:+--codec_depth "$CODEC_DEPTH"} --data data/$ARIA \
         --mix_data data/$POP --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
@@ -247,17 +268,17 @@ codec_diag)  # where a codec loses notes: MAESTRO val + Aria val error breakdown
     done
     ;;
 mirror)  # mirror loop on its own (e.g. from the Colab terminal, next to a watch cell already running)
-    while pgrep -f 'midi_ar.py train' >/dev/null; do mirror_ar; sleep $(( ${MIRROR_MIN:-60} * 60 )); done
-    mirror_ar
+    while pgrep -f 'midi_(rvq|ar).py train' >/dev/null; do mirror_all; sleep $(( ${MIRROR_MIN:-60} * 60 )); done
+    mirror_all
     ;;
 watch)
     sleep 60; last_mirror=$(date +%s)
     while pgrep -f 'midi_(rvq|ar).py train' >/dev/null; do
-        if (( $(date +%s) - last_mirror >= ${MIRROR_MIN:-60} * 60 )); then mirror_ar || true; last_mirror=$(date +%s); fi
+        if (( $(date +%s) - last_mirror >= ${MIRROR_MIN:-60} * 60 )); then mirror_all || true; last_mirror=$(date +%s); fi
         date -u +%H:%M; bash "$SELF" status 2>&1 | grep -E 'tb_logs|val_note_f1|val_loss|training processes' | cut -c1-160
         sleep $(( ${WATCH_MIN:-10} * 60 ))
     done
-    mirror_ar || true
+    mirror_all || true
     echo "no training process left"; bash "$SELF" status 2>&1 | tail -15
     ;;
 resume)
