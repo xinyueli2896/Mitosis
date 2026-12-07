@@ -258,7 +258,7 @@ bash scripts/train.sh expert_mel
 bash scripts/train.sh expert_chord
 bash scripts/train.sh duet_experts            # EXPERT_MEL / EXPERT_CHORD override the expert run dirs
 bash scripts/generate.sh duet_experts         # output id A3exp
-bash scripts/train.sh duet_experts_a3         # Sep 24 A3 architecture exactly + per-stream local enc/dec (id A3exp24)
+bash scripts/train.sh duet_experts_a3         # Sep 24 A3 architecture + per-stream local enc/dec, encoder frozen (id A3exp24)
 bash scripts/evaluate.sh                      # scored as a variant, tested against A3ctcaT
 ```
 

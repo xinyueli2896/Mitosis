@@ -1177,8 +1177,11 @@ class M2CDuetBlockDiffusion(M2CDuetBlockAttn):
         init script fills half of it from each expert and gives each
         router a learnable prior towards its own half.
 
-        freeze_local: freeze both streams' local modules (requires_grad
-        False), for the frozen-vs-trainable ablation.
+        freeze_local: 1 = freeze both streams' local modules (requires_grad
+        False), for the frozen-vs-trainable ablation; 2 = freeze only the
+        input side (local_embedding + local_encoder, both streams) and
+        train the local decoder and output layer, which read the global
+        stack's changing hidden states.
         """
         self.dual_local = bool(dual_local)
         self.stream_ln = bool(stream_ln)
@@ -1200,9 +1203,12 @@ class M2CDuetBlockDiffusion(M2CDuetBlockAttn):
             for layer in self.global_layers:
                 layer.ln_attn = StreamLayerNorm(layer.ln_attn)
                 layer.ln_ffn = StreamLayerNorm(layer.ln_ffn)
-        self.freeze_local = bool(freeze_local)
+        self.freeze_local = int(freeze_local)
+        if self.freeze_local not in (0, 1, 2):
+            raise ValueError(f'freeze_local must be 0, 1 or 2, got {freeze_local}')
         if self.freeze_local:
-            names = list(self._LOCAL_NAMES)
+            names = (list(self._LOCAL_NAMES) if self.freeze_local == 1
+                     else ['local_embedding', 'local_encoder'])
             if self.dual_local:
                 names += [n + '_c' for n in self._LOCAL_NAMES]
             for name in names:
@@ -3564,7 +3570,8 @@ if __name__ == '__main__':
                              'layer (two-backbone Duet)')
     parser.add_argument('--freeze_local', type=int, default=0,
                         help='1 = freeze the local modules of both streams '
-                             '(frozen-vs-trainable ablation)')
+                             '(frozen-vs-trainable ablation); 2 = freeze only '
+                             'the local embedding + encoder, train the decoder')
     parser.add_argument('--no_query', type=int, default=0,
                         help='1 = no draft / query slots: train and decode '
                              'the AR rows only (needs --joint_frame masked)')
@@ -3872,7 +3879,7 @@ if __name__ == '__main__':
         no_query=bool(args.no_query),
         dual_local=bool(args.dual_local),
         stream_ln=bool(args.stream_ln),
-        freeze_local=bool(args.freeze_local),
+        freeze_local=int(args.freeze_local),
         agree_head=bool(args.agree_head),
         cross_lora_rank=args.cross_lora_rank,
         moe_expert_lora_rank=args.moe_expert_lora_rank,

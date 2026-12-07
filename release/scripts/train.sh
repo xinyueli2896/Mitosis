@@ -26,7 +26,7 @@
 #   bash scripts/train.sh expert_chord    # the backbone finetuned on chords only (chord expert)
 #   bash scripts/train.sh duet_experts    # Duet with each stream started from its own expert
 #   bash scripts/train.sh duet_experts_frozen  # duet_experts with both streams' local modules frozen
-#   bash scripts/train.sh duet_experts_a3      # Sep 24 A3 architecture, only the local modules per stream
+#   bash scripts/train.sh duet_experts_a3      # Sep 24 A3 architecture, per-stream local modules (encoder frozen, decoder trained)
 #   bash scripts/train.sh dense           # Duet w/o MoE: one dense FFN of width 6144
 #   bash scripts/train.sh no_draft        # Duet w/o draft tokens
 #   bash scripts/train.sh xattn_only      # no_draft w/o MoE: gated cross-attention only
@@ -112,8 +112,13 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
             if [[ "$SYSTEM" == duet_experts_a3 ]]; then
                 # the Sep 24 A3 architecture exactly, plus only the
                 # per-stream local encoder/decoder: shared LayerNorms
-                # (init = mean of the two experts') and no router bias
-                MB=0; TWO=(--dual_local 1)
+                # (init = mean of the two experts') and no router bias.
+                # Local embedding + encoder frozen (they only read their
+                # own stream's tokens, already trained by the expert);
+                # local decoder + output layer trained, since they read
+                # the global stack's shifting hidden states.
+                # FREEZE_LOCAL=0 trains all, 1 freezes all.
+                MB=0; TWO=(--dual_local 1 --freeze_local "${FREEZE_LOCAL:-2}")
             fi ;;
         duet_stale)
             DRAFT=(--self_cond_prob 1.0 --sc_ar_frac 1.0 --sc_ar_free_run
