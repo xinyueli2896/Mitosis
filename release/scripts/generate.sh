@@ -28,7 +28,7 @@ fi
 
 # Default checkpoints: the released files, or your own run directories.
 case "$SYSTEM" in
-    duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|dense|no_draft|xattn_only|ss_finetuned|ss_scratch) ;;
+    duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|expert_mel|expert_chord|dense|no_draft|xattn_only|ss_finetuned|ss_scratch) ;;
     duet_joint|duet_jointmix|duet_k0|duet_bestar|duet_prevmix|duet_v2mix|duet_prevk0|duet_prevr3|duet_v3rk0|duet_v3rr3|duet_v3g15|duet_v3g2|duet_jfmg15|duet_jfmg2) ;;
     duet_jfmg15s8|duet_jfmg15rnd|duet_jfmg15s8rnd|duet_jfmg15R2|duet_jfmg15s8R2|duet_jfmg15rndR2|duet_jfmg15s8rndR2|duet_jfmeg15|duet_jfmeg15ne|duet_jfms15|duet_jfmssolo|duet_diffusion_cfg15|duet_diffusion_cfg15_confident|duet_diffusion_joint_cfg15|duet_diffusion_gatedjoint_cfg15|duet_diffusion_gatedjoint_noquery_cfg15|duet_jfmg_gatedjoint_cfg15) ;;
     *) echo "generate.sh covers the in-house systems; see scripts/external/ for $SYSTEM" >&2; exit 1 ;;
@@ -116,7 +116,9 @@ case "$SYSTEM" in ss_finetuned|ss_scratch) ;; *)
     echo "[generate] $SYSTEM: prompts on the trained programs, melody $MEL_PROGRAM, chord $CHORD_PROGRAM"
     ;;
 esac
-if [[ -z "${CKPT:-}" && "$DATASET" == pop909 && "$CKPT_SYS" == duet && "$SYSTEM" == duet_bestar ]]; then
+if [[ -z "${CKPT:-}" && "$SYSTEM" == expert_* ]]; then
+    CKPT="$(expert_dir "${SYSTEM#expert_}")"
+elif [[ -z "${CKPT:-}" && "$DATASET" == pop909 && "$CKPT_SYS" == duet && "$SYSTEM" == duet_bestar ]]; then
     echo "ERROR: the released duet checkpoint has no best_ar/; pass CKPT=<run dir>/best_ar" >&2; exit 1
 elif [[ -z "${CKPT:-}" && "$DATASET" == pop909 && "$CKPT_SYS" =~ ^(duet|dense|no_draft|ss_finetuned|ss_scratch)$ ]]; then
     CKPT="ckpt/$CKPT_SYS"
@@ -286,6 +288,19 @@ no_draft|xattn_only)
         --prompt-length "$PROMPT_LENGTH" --gen-length "$GEN_LENGTH" \
         --temperature 1.0 --n-samples "$N_SAMPLES" --max-polyphony 4 --skip-existing \
         --model-size large --moe-num-experts $K --moe-topk $TOPK
+    ;;
+expert_mel|expert_chord)
+    # duet_experts' stream experts on their own, for listening: each
+    # continues ONLY its stream's prompt (melody or chord track alone),
+    # same prompt and total length as every system, cp4 like its
+    # training tensor. Not scored by evaluate.sh. Writes
+    # temp/E1/Xmel|Xchord/<song>.mid_temp1.0_continuation_<i>.mid
+    SUB=$MEL_SUB; [[ "$SYSTEM" == expert_chord ]] && SUB=$CHORD_SUB
+    python cp_transformer_inference.py --ckpt "$CKPT" \
+        --midi-folder "$PDIR/$SUB" \
+        --prompt-length "$PROMPT_LENGTH" --gen-length "$GEN_LENGTH" \
+        --temperature 1.0 --n-samples "$N_SAMPLES" --max-polyphony 4 --skip-existing \
+        --no-split-tracks --save-name "${OUT#temp/}"
     ;;
 ss_finetuned|ss_scratch)
     # single stream: continues the merged file (chords on program 48) and
