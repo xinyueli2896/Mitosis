@@ -126,6 +126,7 @@ system_id() {
         expert_chord)  echo Xchord ;;
         dense)         echo D1 ;;
         no_draft)      echo A1 ;;
+        xattn_only)    echo C1 ;;      # rebuttal: no_draft w/o MoE (cross-attention only)
         ss_finetuned)  echo S1 ;;
         ss_scratch)    echo S-scratch ;;
         wholesong)     echo WSfv4 ;;
@@ -143,7 +144,7 @@ JFMG15_SWEEP="duet_jfmg15s8 duet_jfmg15rnd duet_jfmg15s8rnd duet_jfmg15R2 duet_j
 # heads alone (duet_prevk0) and its refine run 3 rounds (duet_prevr3).
 # Scored when complete, kept out of Table 1 and Figure 2.
 DUET_VARIANTS="duet_experts duet_experts_frozen duet_v2 duet_v2c48 duet_prev duet_v3 duet_joint duet_jointmix duet_k0 duet_bestar duet_prevmix duet_v2mix duet_prevk0 duet_prevr3 duet_v3r duet_v3rk0 duet_v3rr3 duet_v3h duet_v3o duet_jf duet_jfr duet_jfm duet_v3g duet_jfmg duet_v3g15 duet_v3g2 duet_jfmg15 duet_jfmg2 $JFMG15_SWEEP duet_jfme duet_jfmeg duet_jfmeg15 duet_jfmeg15ne duet_jfms duet_jfms15 duet_jfmssolo duet_diffusion duet_diffusion_cfg15 duet_diffusion_cfg15_confident duet_diffusion_joint duet_diffusion_joint_cfg15 duet_diffusion_gatedjoint duet_diffusion_gatedjoint_cfg15 duet_diffusion_gatedjoint_noquery duet_diffusion_gatedjoint_noquery_cfg15 duet_jfmg_gatedjoint duet_jfmg_gatedjoint_cfg15"
-ALL_SYSTEMS="duet duet_stale dense no_draft ss_finetuned ss_scratch wholesong amt $DUET_VARIANTS"
+ALL_SYSTEMS="duet duet_stale dense no_draft xattn_only ss_finetuned ss_scratch wholesong amt $DUET_VARIANTS"
 
 # expert_dir mel|chord: the run directory train.sh expert_mel / expert_chord
 # wrote (its best checkpoint is picked by validation loss at load).

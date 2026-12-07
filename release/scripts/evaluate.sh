@@ -84,8 +84,8 @@ fi
 # single-stream model trained from scratch (left of the dashed rule);
 # hollow star = best of all systems where different
 # the stale-draft variant is drawn (and ranked) only when it was scored
-RANKED="A3ctcaT D1 A1 S-scratch"; FIG_EXCLUDE="A3stale $VARIANT_IDS"
-[[ " ${SCORED[*]} " == *" A3stale "* ]] && { RANKED="A3ctcaT A3stale D1 A1 S-scratch"; FIG_EXCLUDE="$VARIANT_IDS"; }
+RANKED="A3ctcaT D1 A1 S-scratch"; FIG_EXCLUDE="A3stale C1 $VARIANT_IDS"
+[[ " ${SCORED[*]} " == *" A3stale "* ]] && { RANKED="A3ctcaT A3stale D1 A1 S-scratch"; FIG_EXCLUDE="C1 $VARIANT_IDS"; }
 python plot_e1_box.py --csv results/${RESULTS_TAG}_metrics.csv --out figures/${RESULTS_TAG}_prompt_fit \
     --exclude "$FIG_EXCLUDE" \
     --block "prompt fit" --orient v --ncols 4 --width 7 --panel-height 1.3 \

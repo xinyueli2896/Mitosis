@@ -50,6 +50,7 @@ identical to upstream, so the single-stream models use the same package.
 | Duet (ours) | `duet` | `A3ctcaT` | backbone copied into two streams, 4 shared experts (top-2), draft tokens | draft-and-denoise, leader alternating per frame, T=1 |
 | Duet w/o MoE (dense) | `dense` | `D1` | same, one dense feed-forward block of width 6144 | as Duet |
 | Duet w/o draft tokens | `no_draft` | `A1` | same attention and experts, no draft tokens | autoregressive, T=1 |
+| Cross-attention only (rebuttal, not in the paper) | `xattn_only` | `C1` | `no_draft` without the experts: the backbone's own feed-forward, so the only addition is the gated cross-stream attention | autoregressive, T=1 |
 | Single-stream (scratch) | `ss_scratch` | `S-scratch` | backbone architecture on the merged sequence, random init | autoregressive, T=1 |
 | Single-stream (finetuned) | `ss_finetuned` | `S1` | the backbone finetuned on the merged sequence | autoregressive, T=1 |
 | Whole-Song Gen | `wholesong` | `WSfv4` | Wang et al., ICLR 2024 | its own sampler |

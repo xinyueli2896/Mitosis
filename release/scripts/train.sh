@@ -28,6 +28,7 @@
 #   bash scripts/train.sh duet_experts_frozen  # duet_experts with both streams' local modules frozen
 #   bash scripts/train.sh dense           # Duet w/o MoE: one dense FFN of width 6144
 #   bash scripts/train.sh no_draft        # Duet w/o draft tokens
+#   bash scripts/train.sh xattn_only      # no_draft w/o MoE: gated cross-attention only
 #   bash scripts/train.sh ss_finetuned    # single-stream backbone, finetuned
 #   bash scripts/train.sh ss_scratch      # single-stream backbone, random init
 #
@@ -42,7 +43,7 @@
 # Knobs (environment): MAX_LR, LR_TOTAL_STEPS, BATCH_SIZE (per GPU),
 # RUN_TAG (run-name suffix), WANDB=1 (log to Weights & Biases).
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-SYSTEM="${1:?usage: train.sh duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|expert_mel|expert_chord|dense|no_draft|ss_finetuned|ss_scratch}"
+SYSTEM="${1:?usage: train.sh duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|expert_mel|expert_chord|dense|no_draft|xattn_only|ss_finetuned|ss_scratch}"
 system_id "$SYSTEM" >/dev/null
 
 NGPUS="$(n_gpus)"
@@ -277,30 +278,49 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
         --checkpoint_path "$START"
     echo "[train] checkpoints under $DUET/$RUN_DIR"
     ;;
-no_draft)
+no_draft|xattn_only)
     # The same two-stream model without draft tokens: per-stream attention
     # with gated cross-stream reads and the shared experts, decoded
     # autoregressively.
+    # xattn_only (rebuttal ablation): no_draft without the MoE. One dense
+    # feed-forward per layer, copied from the backbone's own (its width,
+    # not dense's 6144), so the only addition to the backbone is the
+    # gated cross-stream attention. Own init file and run tag, and it
+    # resumes from its last.ckpt, so it can run in requeued slices.
     MAX_POLYPHONY=4
     export MELCHORD_CP="$MAX_POLYPHONY"
     need "data/${DUET_DATA}_melody_cp${MELCHORD_CP}_v2.pt" "Run 'prepare_data.sh train' or download the data."
     need "$BACKBONE" "Download the pretrained backbone (scripts/download.sh)."
-    INIT="ckpt/init/no_draft_init.ckpt"
+    if [[ "$SYSTEM" == xattn_only ]]; then
+        EXPERTS=(--moe_num_experts 1 --moe_topk 1)
+        RUN_TAG="${RUN_TAG:-xattn_only}"; MON=0
+    else
+        EXPERTS=(--moe_num_experts 4 --moe_topk 2); MON=500
+    fi
+    INIT="ckpt/init/${SYSTEM}_init.ckpt"
+    mkdir -p "$(dirname "$INIT")"
     [[ -f "$INIT" ]] || python init_pretrained_into_intra_cross_attn.py \
         --pretrained "$BACKBONE" --output "$INIT" \
         --model_size large --global_num_layers 12 \
-        --moe_num_experts 4 --moe_topk 2 --gate_init_bias -10.0
+        "${EXPERTS[@]}" --gate_init_bias -10.0
+    START=(--checkpoint_path "$INIT" --fresh_schedule)
+    if [[ "$SYSTEM" == xattn_only ]]; then
+        RUN_DIR="ckpt/m2c_intra_cross_attn_v1.0_large_gnl12_${TASK}_${RUN_TAG}_batch_$((${BATCH_SIZE:-4} * NGPUS))_schedule"
+        if [[ -f "$RUN_DIR/last.ckpt" ]]; then
+            START=(--checkpoint_path "$RUN_DIR/last.ckpt"); echo "[train] resuming $RUN_DIR/last.ckpt"
+        fi
+    fi
     launch cp_transformer_m2c_intra_cross_attn.py \
         --task "$TASK" --max_polyphony "$MAX_POLYPHONY" \
         --batch_size "${BATCH_SIZE:-4}" --model_size large \
-        --moe_num_experts 4 --moe_topk 2 \
+        "${EXPERTS[@]}" \
         --max_lr "$MAX_LR" --lr_total_steps "${LR_TOTAL_STEPS:-50000}" \
         --val_check_interval 500 --ctx_corrupt_prob 0.0 --ctx_corrupt_len 8 \
         --time_rope_aligned 1 --gradient_clip_val 1.0 --aux_loss_weight 0.01 \
-        --moe_monitor_every_n_steps 500 --dump_samples_dir "temp/train_samples_no_draft$DS_SUFFIX" \
-        --gate_init_bias -10.0 --fresh_schedule \
+        --moe_monitor_every_n_steps "$MON" --dump_samples_dir "temp/train_samples_$SYSTEM$DS_SUFFIX" \
+        --gate_init_bias -10.0 \
         ${RUN_TAG:+--run_tag "$RUN_TAG"} $(wandb_flag --wandb "") \
-        --checkpoint_path "$INIT"
+        "${START[@]}"
     ;;
 expert_mel|expert_chord)
     # The stream experts for duet_experts: the backbone finetuned on ONE
