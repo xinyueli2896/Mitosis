@@ -23,7 +23,13 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 REL="$PWD"; D="$REL/duet"
-DRIVE="${DRIVE:-/content/drive/MyDrive/mitosis_xattn}"
+# Without a Drive mount (it needs the owner's click), everything stays on the
+# runtime under /content/xattn_nodrive; mount Drive later and run `mirror`
+# with the default DRIVE to copy the checkpoints over.
+if [[ -z "${DRIVE:-}" ]]; then
+    if mountpoint -q /content/drive 2>/dev/null; then DRIVE=/content/drive/MyDrive/mitosis_xattn
+    else DRIVE=/content/xattn_nodrive; echo "[colab_xattn] Drive not mounted: using $DRIVE"; fi
+fi
 export BATCH_SIZE="${BATCH_SIZE:-8}" MAX_LR="${MAX_LR:-7e-5}" LR_TOTAL_STEPS="${LR_TOTAL_STEPS:-50000}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 BACKBONE_FILE=cp_transformer_v0.42_size1_batch_48_schedule.epoch.00.fin.ckpt
