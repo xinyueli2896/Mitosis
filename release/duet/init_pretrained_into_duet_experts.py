@@ -29,6 +29,11 @@ experts are copies of its own stream's FFN and every stream computes
 exactly its expert. The prior is a parameter, not a mask: a stream can
 learn to route into the other expert's FFNs.
 
+--stream_ln 0 --router_prior 0 (train.sh duet_experts_a3) keeps the Sep 24
+A3 architecture exactly, apart from the per-stream local modules: shared
+LayerNorms (mean of the two experts') and no router bias, so at step 0 a
+token may route to the other stream's experts.
+
 The A.3 extras start as in the paper: cross and frame gates closed
 (bias -10), mask and k embeddings zero.
 
@@ -63,7 +68,7 @@ def load_sd(path):
     return path, sd
 
 
-def stream_targets(src_key, src_val, n_experts, stream):
+def stream_targets(src_key, src_val, n_experts, stream, stream_ln=True):
     """The paper's per-layer remap, restricted to one stream: its own
     Q/K/V/O, its own LayerNorm of the pair, its own half of the pool."""
     sfx = '_m.' if stream == 0 else '_c.'
@@ -71,7 +76,9 @@ def stream_targets(src_key, src_val, n_experts, stream):
     lo, hi = (0, half) if stream == 0 else (half, n_experts)
     out = []
     for tgt, v in _map_global_key(src_key, src_val, n_experts):
-        if '.ln_attn.' in tgt or '.ln_ffn.' in tgt:
+        if ('.ln_attn.' in tgt or '.ln_ffn.' in tgt) and not stream_ln:
+            out.append(('avg:' + tgt, v))   # shared LN: caller averages the two experts
+        elif '.ln_attn.' in tgt or '.ln_ffn.' in tgt:
             ln = '.ln_attn.' if '.ln_attn.' in tgt else '.ln_ffn.'
             out.append((tgt.replace(ln, ln + ('ln_m.' if stream == 0
                                               else 'ln_c.')), v))
@@ -103,7 +110,11 @@ def main():
     ap.add_argument('--diffusion_K', type=int, default=4)
     ap.add_argument('--router_prior', type=float, default=4.0,
                     help='initial routing bias towards each stream\'s own '
-                         'half of the expert pool (learnable)')
+                         'half of the expert pool (learnable); 0 = no router '
+                         'bias at all, as the Sep 24 A3 model')
+    ap.add_argument('--stream_ln', type=int, default=1,
+                    help='1: per-stream LayerNorms; 0: the Sep 24 shared '
+                         'LayerNorms, initialised to the mean of both experts\'')
     ap.add_argument('--seed', type=int, default=0)
     args = ap.parse_args()
     E = args.moe_num_experts
@@ -127,8 +138,9 @@ def main():
             global_num_layers=gnl, gate_init_bias=args.gate_init_bias,
             query_loss_weight=args.query_loss_weight,
             diffusion_K=args.diffusion_K,
-            moe_modality_gates=True, moe_modality_bias=True,
-            dual_local=True, stream_ln=True,
+            moe_modality_gates=True,
+            moe_modality_bias=bool(args.router_prior),
+            dual_local=True, stream_ln=bool(args.stream_ln),
         )
 
     net = build()
@@ -136,6 +148,7 @@ def main():
     assert_vocab_matches(sd_m, tgt)
     assert_vocab_matches(sd_c, tgt)
     filled = set()
+    avg = {}
 
     def put(key, val, who):
         if key not in tgt:
@@ -155,21 +168,30 @@ def main():
                 put(k if stream == 0 else k.replace('.', '_c.', 1), v, who)
                 n_local += 1
                 continue
-            for t, tv in stream_targets(k, v, E, stream):
+            for t, tv in stream_targets(k, v, E, stream, bool(args.stream_ln)):
                 if t == 'global_sos':
+                    continue
+                if t.startswith('avg:'):
+                    avg.setdefault(t[4:], []).append(v if tv is None else tv)
+                    n_glob += 1
                     continue
                 put(t, v if tv is None else tv, who)
                 n_glob += 1
         print(f'[init] {who}: {n_local} local tensors, {n_glob} global tensors')
 
+    for k, vs in avg.items():
+        if len(vs) != 2:
+            raise SystemExit(f'[init] shared LN {k}: {len(vs)} sources, want 2')
+        put(k, (vs[0] + vs[1]) / 2, 'shared LN')
     put('global_sos', sd_m['global_sos'], 'melody')
     put('sos_offset_c', sd_c['global_sos'] - sd_m['global_sos'], 'chord')
 
-    prior = torch.zeros(2, E)
-    prior[0, :E // 2] = args.router_prior
-    prior[1, E // 2:] = args.router_prior
-    for i in range(gnl):
-        put(f'global_layers.{i}.ffn.modality_bias', prior, 'router')
+    if args.router_prior:
+        prior = torch.zeros(2, E)
+        prior[0, :E // 2] = args.router_prior
+        prior[1, E // 2:] = args.router_prior
+        for i in range(gnl):
+            put(f'global_layers.{i}.ffn.modality_bias', prior, 'router')
 
     # Everything from the backbones must be filled; what is left must be
     # the A.3 extras the paper also starts fresh.
@@ -189,7 +211,8 @@ def main():
         os.makedirs(out_dir, exist_ok=True)
     torch.save({'state_dict': net.state_dict(),
                 'experts': {'melody': mel_path, 'chord': chord_path,
-                            'router_prior': args.router_prior}},
+                            'router_prior': args.router_prior,
+                            'stream_ln': args.stream_ln}},
                args.output)
     print(f'[save] {args.output}')
 
