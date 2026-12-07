@@ -5,7 +5,7 @@
 #   sbatch --gres=gpu:2 --export=ALL,SONG_LIMIT=10 slurm/run.sbatch parallel.sh \
 #       "generate.sh expert_mel" "generate.sh expert_chord"
 #   sbatch --gres=gpu:2 slurm/run.sbatch parallel.sh \
-#       "SHARD=1/2 generate.sh duet_experts" "SHARD=2/2 generate.sh duet_experts"
+#       "SHARD=0/2 generate.sh duet_experts" "SHARD=1/2 generate.sh duet_experts"
 #
 # Leading KEY=val words set env for that command only. Output lines are
 # prefixed [g<i>]. Exits non-zero if any command fails, so afterok holds.
