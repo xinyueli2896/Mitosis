@@ -153,21 +153,26 @@ OUT="$OUT_ROOT/$ID"
 # The generators read whole folders, so a shard is a folder of links to
 # its songs, one per system and shard (parallel calls never share one).
 # Outputs still go to $OUT; finished songs are skipped there as usual.
+# SONG_LIMIT=N: only the first N songs (sorted, before sharding), e.g.
+# for a trial listen; a later full run skips them as finished.
 PDIR="$PROMPTS"
-if [[ -n "${SHARD:-}" ]]; then
-    PDIR="$PROMPTS/shards/${SYSTEM}_${SHARD/\//of}"
+if [[ -n "${SHARD:-}" || -n "${SONG_LIMIT:-}" ]]; then
+    _tag="${SHARD:-all}"; _tag="${_tag/\//of}${SONG_LIMIT:+_first$SONG_LIMIT}"
+    PDIR="$PROMPTS/shards/${SYSTEM}_${_tag}"
     mkdir -p "$PDIR"
     for sub in mel $MEL_SUB $CHORD_SUB merged_tagged; do
         mkdir -p "$PDIR/$sub"
         find "$PDIR/$sub" -maxdepth 1 -name '*.mid' -type l -delete
     done
-    SONGS=$(shard $(for f in "$PROMPTS"/mel/*.mid; do basename "$f" .mid; done))
+    _all=$(for f in "$PROMPTS"/mel/*.mid; do basename "$f" .mid; done)
+    [[ -n "${SONG_LIMIT:-}" ]] && _all=$(head -n "$SONG_LIMIT" <<< "$_all")
+    SONGS=$(shard $_all)
     for s in $SONGS; do
         for sub in mel $MEL_SUB $CHORD_SUB merged_tagged; do
             ln -sf "$(readlink -f "$PROMPTS/$sub/$s.mid")" "$PDIR/$sub/$s.mid"
         done
     done
-    echo "[generate] $SYSTEM shard $SHARD: $(wc -w <<< "$SONGS") songs"
+    echo "[generate] $SYSTEM shard ${SHARD:-all}${SONG_LIMIT:+, first $SONG_LIMIT}: $(wc -w <<< "$SONGS") songs"
 fi
 
 case "$SYSTEM" in
