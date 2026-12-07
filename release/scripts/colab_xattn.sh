@@ -97,7 +97,8 @@ train() {
         echo "[train] restoring checkpoints from Drive"
         cp "$DRIVE/ckpt/$RUN/"*.ckpt "$D/ckpt/$RUN/"
     fi
-    nohup bash scripts/train.sh xattn_only >> "$LOG" 2>&1 &
+    # own session: interrupting the notebook cell (to mount Drive, say) leaves training running
+    setsid nohup bash scripts/train.sh xattn_only >> "$LOG" 2>&1 < /dev/null &
     echo "[train] started (pid $!), log $LOG"
 }
 
