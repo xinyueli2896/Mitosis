@@ -12,13 +12,12 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 REL="$PWD"; D="$REL/duet"
-source scripts/common.sh
 BB="ckpt/cp_transformer_v0.42_size1_batch_48_schedule.epoch.00.fin.ckpt"
 
 build() {
     [[ -f "$D/$BB" ]] || python -c "from huggingface_hub import hf_hub_download as h; h('c0smic1atte/duet-melchord-dense', '$(basename $BB)', local_dir='$D/ckpt')"
-    [[ -f "$D/ckpt/init/duet_experts_init.ckpt" ]] || HF_REPO=c0smic1atte/duet-experts-a3 bash scripts/download.sh 'ckpt/init/duet_experts_init.ckpt'
-    [[ -f "$D/data/pop909_melody_cp4_v2.pt" ]] || HF_REPO=c0smic1atte/duet-experts-a3 bash scripts/download.sh 'data/*'
+    [[ -f "$D/ckpt/init/duet_experts_init.ckpt" ]] || HF_REPO=c0smic1atte/duet-experts-a3 bash "$REL/scripts/download.sh" 'ckpt/init/duet_experts_init.ckpt'
+    [[ -f "$D/data/pop909_melody_cp4_v2.pt" ]] || HF_REPO=c0smic1atte/duet-experts-a3 bash "$REL/scripts/download.sh" 'data/*'
     cd "$D"
     [[ -f ckpt/init/duet_backbone2_init.ckpt ]] || python init_pretrained_into_duet_experts.py \
         --melody_expert "$BB" --chord_expert "$BB" --output ckpt/init/duet_backbone2_init.ckpt \
