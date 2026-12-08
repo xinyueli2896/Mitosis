@@ -160,6 +160,8 @@ def main():
     mod_a, mod_b = task.mod_a_path, task.mod_b_path
     db_map = os.path.splitext(mod_b)[0] + '.downbeats.pt'
     dev = args.device
+    amp_dtype = (torch.bfloat16 if dev.startswith('cuda') and torch.cuda.is_bf16_supported()
+                 else torch.float16)   # T4 has no bf16
     for ck in args.ckpt:
         path = resolve_best_ckpt(ck)
         print(f'\n=== {path}', flush=True)
@@ -180,7 +182,7 @@ def main():
         val = FramedDataset(mod_b, TRAIN_LENGTH, args.batch_size, split='val',
                             mel_path=mod_a, downbeat_path=db_map)
         s = stats_init(); losses = []
-        with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=dev.startswith('cuda')):
+        with torch.no_grad(), torch.autocast('cuda', dtype=amp_dtype, enabled=dev.startswith('cuda')):
             for bi, batch in enumerate(val):
                 if bi >= args.n_batches:
                     break
