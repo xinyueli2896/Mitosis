@@ -5,6 +5,7 @@
 # ctc_alt val_gen melody metrics (duet/make_hybrid_init.py, colab_grid.sh).
 #
 #   bash scripts/colab_hybrid.sh build   # backbone + expert init from HF, build ckpt/init/hybrid_*.ckpt
+#     HYB_PARTS= SOUPS= ... build        # only bb_a3 (no backbone2/hybrid/soup inits; less RAM)
 #   bash scripts/colab_hybrid.sh run     # background: grid over VARIANTS, each stopped at STOP_AT
 #
 # VARIANTS ("hyb_none hyb_attn hyb_ffn hyb_local"), STOP_AT (500), and the
@@ -19,11 +20,11 @@ build() {
     [[ -f "$D/ckpt/init/duet_experts_init.ckpt" ]] || HF_REPO=c0smic1atte/duet-experts-a3 bash "$REL/scripts/download.sh" 'ckpt/init/duet_experts_init.ckpt'
     [[ -f "$D/data/pop909_melody_cp4_v2.pt" ]] || HF_REPO=c0smic1atte/duet-experts-a3 bash "$REL/scripts/download.sh" 'data/*'
     cd "$D"
-    [[ -f ckpt/init/duet_backbone2_init.ckpt ]] || python init_pretrained_into_duet_experts.py \
+    [[ -z "${HYB_PARTS-x}" || -f ckpt/init/duet_backbone2_init.ckpt ]] || python init_pretrained_into_duet_experts.py \
         --melody_expert "$BB" --chord_expert "$BB" --output ckpt/init/duet_backbone2_init.ckpt \
         --model_size large --global_num_layers 12 --moe_num_experts 4 --moe_topk 2 \
         --gate_init_bias -10.0 --query_loss_weight 2.0 --diffusion_K 4 --router_prior 4.0 --stream_ln 1
-    for p in none attn ffn local; do
+    for p in ${HYB_PARTS-none attn ffn local}; do
         [[ -f ckpt/init/hybrid_$p.ckpt ]] || python make_hybrid_init.py --base ckpt/init/duet_backbone2_init.ckpt \
             --donor ckpt/init/duet_experts_init.ckpt --parts "$p" --output ckpt/init/hybrid_$p.ckpt
     done
@@ -36,7 +37,7 @@ build() {
     # hybrid_all = the expert init itself; hybrid_soup<a> = per-stream weight
     # soup backbone + 0.<a> * (expert - backbone) on every part
     [[ -f ckpt/init/hybrid_all.ckpt ]] || ln -s duet_experts_init.ckpt ckpt/init/hybrid_all.ckpt
-    for a in ${SOUPS:-5}; do
+    for a in ${SOUPS-5}; do
         [[ -f ckpt/init/hybrid_soup$a.ckpt ]] || python make_hybrid_init.py --base ckpt/init/duet_backbone2_init.ckpt \
             --donor ckpt/init/duet_experts_init.ckpt --parts attn,ffn,local --alpha "0.$a" \
             --output ckpt/init/hybrid_soup$a.ckpt
