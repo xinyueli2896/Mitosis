@@ -166,7 +166,7 @@ if [[ -n "${SHARD:-}" || -n "${SONG_LIMIT:-}" || -n "${SONG_IDS:-}" ]]; then
         find "$PDIR/$sub" -maxdepth 1 -name '*.mid' -type l -delete
     done
     _all=$(for f in "$PROMPTS"/mel/*.mid; do basename "$f" .mid; done)
-    [[ -n "${SONG_IDS:-}" ]] && _all=$(tr ' ' '\n' <<< "$SONG_IDS" | grep -Fxf - <<< "$_all")
+    [[ -n "${SONG_IDS:-}" ]] && _all=$(grep -Fxf <(tr ' ' '\n' <<< "$SONG_IDS") <<< "$_all")
     [[ -n "${SONG_LIMIT:-}" ]] && _all=$(head -n "$SONG_LIMIT" <<< "$_all")
     SONGS=$(shard $_all)
     for s in $SONGS; do
