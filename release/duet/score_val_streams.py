@@ -19,7 +19,8 @@ import torch.nn.functional as F
 
 KEYS = ('ar_ce_m', 'ar_ce_c', 'q_ce_m', 'q_ce_c',
         'empty_m', 'empty_c', 'ar_pempty_m', 'ar_pempty_c',
-        'q_empty_m', 'q_empty_c', 'q_pempty_m', 'q_pempty_c')
+        'q_empty_m', 'q_empty_c', 'q_pempty_m', 'q_pempty_c',
+        'ar_poprog_m', 'ar_poprog_c', 'q_poprog_m', 'q_poprog_c')
 
 
 def stats_init():
@@ -41,14 +42,21 @@ def accumulate(s, x, ar_logits, q_logits, tq, pad, eos, warn=False):
     ce = F.cross_entropy(ar.reshape(-1, V), x.reshape(-1), ignore_index=pad,
                          reduction='none').view(B, L, S)
     content = ((x != pad) & (x != eos)).float()
-    p0 = torch.softmax(ar[:, :, 0], -1)[..., eos]                   # [B, L]
+    pr = torch.softmax(ar[:, :, 0], -1)                             # [B, L, V]
+    p0 = pr[..., eos]                                                # [B, L]
     real = (x[:, :, 0] != pad).float()
     empty = (x[:, :, 0] == eos).float() * real
+    # notes frames: probability mass on a program token other than the
+    # frame's true program (what A3_LOCK_PROGRAM removes at decode time)
+    notes = real * (x[:, :, 0] < 128).float()
+    tprog = x[:, :, 0].clamp(0, 127)
+    poprog = pr[..., :128].sum(-1) - pr[..., :128].gather(-1, tprog.unsqueeze(-1)).squeeze(-1)
     for par, sx in ((0, 'm'), (1, 'c')):
         sl = slice(par, None, 2)
         add(s, 'ar_ce_' + sx, (ce[:, sl] * content[:, sl]).sum(), content[:, sl].sum())
         add(s, 'empty_' + sx, empty[:, sl].sum(), real[:, sl].sum())
         add(s, 'ar_pempty_' + sx, (p0[:, sl] * real[:, sl]).sum(), real[:, sl].sum())
+        add(s, 'ar_poprog_' + sx, (poprog[:, sl] * notes[:, sl]).sum(), notes[:, sl].sum())
     if q_logits is None or tq is None:
         return
     tq = [int(t) for t in (tq if isinstance(tq, (list, tuple)) else [tq])]
@@ -61,14 +69,19 @@ def accumulate(s, x, ar_logits, q_logits, tq, pad, eos, warn=False):
     qce = F.cross_entropy(q.reshape(-1, V), tgt.reshape(-1), ignore_index=pad,
                           reduction='none').view(tgt.shape)
     qcont = ((tgt != pad) & (tgt != eos)).float()
-    qp0 = torch.softmax(q[:, :, 0], -1)[..., eos]
+    qpr = torch.softmax(q[:, :, 0], -1)
+    qp0 = qpr[..., eos]
     qreal = (tgt[:, :, 0] != pad).float()
     qempty = (tgt[:, :, 0] == eos).float() * qreal
+    qnotes = qreal * (tgt[:, :, 0] < 128).float()
+    qtp = tgt[:, :, 0].clamp(0, 127)
+    qpo = qpr[..., :128].sum(-1) - qpr[..., :128].gather(-1, qtp.unsqueeze(-1)).squeeze(-1)
     for par, sx in ((0, 'm'), (1, 'c')):
         sl = slice(par, None, 2)
         add(s, 'q_ce_' + sx, (qce[:, sl] * qcont[:, sl]).sum(), qcont[:, sl].sum())
         add(s, 'q_empty_' + sx, qempty[:, sl].sum(), qreal[:, sl].sum())
         add(s, 'q_pempty_' + sx, (qp0[:, sl] * qreal[:, sl]).sum(), qreal[:, sl].sum())
+        add(s, 'q_poprog_' + sx, (qpo[:, sl] * qnotes[:, sl]).sum(), qnotes[:, sl].sum())
 
 
 
@@ -78,7 +91,8 @@ def report(name, s, losses):
     for sx, lab in (('m', 'melody'), ('c', 'chord')):
         print(f'[score]   {lab:6s}  AR content CE {r["ar_ce_"+sx]:.4f}  query content CE {r["q_ce_"+sx]:.4f}  '
               f'| empty frames: data {r["empty_"+sx]:.3f}  AR P(empty) {r["ar_pempty_"+sx]:.3f}  '
-              f'query: data {r["q_empty_"+sx]:.3f}  P(empty) {r["q_pempty_"+sx]:.3f}')
+              f'query: data {r["q_empty_"+sx]:.3f}  P(empty) {r["q_pempty_"+sx]:.3f}  '
+              f'| P(other program) AR {r["ar_poprog_"+sx]:.3f} query {r["q_poprog_"+sx]:.3f}')
 
 
 def main():
