@@ -273,7 +273,10 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
             # melody stream from the melody expert, chord stream from the
             # chord expert (train.sh expert_mel / expert_chord first);
             # EXPERT_MEL / EXPERT_CHORD = a run dir or .ckpt to use instead
-            EM="${EXPERT_MEL:-$(expert_dir mel)}"; EC="${EXPERT_CHORD:-$(expert_dir chord)}"
+            # (only looked up when the init still has to be built)
+            if [[ ! -f "$INIT" ]]; then
+                EM="${EXPERT_MEL:-$(expert_dir mel)}"; EC="${EXPERT_CHORD:-$(expert_dir chord)}"
+            fi
             ( flock 9
               [[ -f "$INIT" ]] || python init_pretrained_into_duet_experts.py \
                   --melody_expert "$EM" --chord_expert "$EC" --output "$INIT" \
