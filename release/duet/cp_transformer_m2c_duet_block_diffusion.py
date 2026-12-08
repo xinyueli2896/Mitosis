@@ -3290,6 +3290,11 @@ if __name__ == '__main__':
     parser.add_argument('--moe_monitor_every_n_steps', type=int, default=0)
     parser.add_argument('--moe_monitor_n_samples', type=int, default=4)
     parser.add_argument('--dump_samples_dir', type=str, default=None)
+    parser.add_argument('--val_gen_every', type=int, default=0,
+                        help='free-running generation on fixed val windows every N steps '
+                             '(val_generate.py; melody density/silence/pitch metrics + MIDIs); 0 = off')
+    parser.add_argument('--val_gen_dir', type=str, default=None)
+    parser.add_argument('--val_gen_n', type=int, default=4)
     parser.add_argument('--dump_samples_n', type=int, default=4)
     parser.add_argument('--dump_samples_every_n_epochs', type=int, default=None)
     parser.add_argument('--max_polyphony', type=int, default=16)
@@ -4042,6 +4047,11 @@ if __name__ == '__main__':
                 n_samples=args.moe_monitor_n_samples,
             ).as_callback()
         )
+    if args.val_gen_every > 0:
+        from val_generate import ValGenerate
+        extra_callbacks.append(ValGenerate(
+            val_set, args.val_gen_dir or os.path.join('temp', 'val_gen', model_name),
+            every=args.val_gen_every, n=args.val_gen_n).as_callback())
     if args.dump_samples_dir is not None:
         from dump_train_samples import DumpInputSamplesCallback
         extra_callbacks.append(

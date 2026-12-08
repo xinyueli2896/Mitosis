@@ -43,7 +43,8 @@
 # runs unless MAX_LR is set. Re-running resumes from the run's last.ckpt.
 #
 # Knobs (environment): MAX_LR, LR_TOTAL_STEPS, BATCH_SIZE (per GPU),
-# RUN_TAG (run-name suffix), WANDB=1 (log to Weights & Biases).
+# RUN_TAG (run-name suffix), WANDB=1 (log to Weights & Biases),
+# VAL_GEN_EVERY=N (duet systems: free-running generation + melody metrics every N steps, val_generate.py).
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 SYSTEM="${1:?usage: train.sh duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|duet_experts_a3|duet_experts_a3p|expert_mel|expert_chord|dense|no_draft|xattn_only|ss_finetuned|ss_scratch}"
 system_id "$SYSTEM" >/dev/null
@@ -302,6 +303,7 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
         --query_pairs "$QP" --query_block 1 --decoy_corruption 0 \
         --decoy_mask_residual 0.25 --decoy_lag_bins 1:2,3:11,12:19 \
         --model_abbr "$ABBR" --diffusion_K 4 --step_ckpt_every 5000 \
+        ${VAL_GEN_EVERY:+--val_gen_every "$VAL_GEN_EVERY" --val_gen_dir "temp/val_gen/$(basename "$RUN_DIR")"} \
         ${RUN_TAG:+--run_tag "$RUN_TAG"} $(wandb_flag --wandb "") \
         --checkpoint_path "$START"
     echo "[train] checkpoints under $DUET/$RUN_DIR"
