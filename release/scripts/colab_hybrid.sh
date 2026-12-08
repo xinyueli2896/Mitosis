@@ -27,6 +27,12 @@ build() {
         [[ -f ckpt/init/hybrid_$p.ckpt ]] || python make_hybrid_init.py --base ckpt/init/duet_backbone2_init.ckpt \
             --donor ckpt/init/duet_experts_init.ckpt --parts "$p" --output ckpt/init/hybrid_$p.ckpt
     done
+    # bb_a3: the backbone in the duet_experts_a3 architecture (dual local
+    # modules only: shared LNs, no router prior)
+    [[ -f ckpt/init/bb_a3.ckpt ]] || python init_pretrained_into_duet_experts.py \
+        --melody_expert "$BB" --chord_expert "$BB" --output ckpt/init/bb_a3.ckpt \
+        --model_size large --global_num_layers 12 --moe_num_experts 4 --moe_topk 2 \
+        --gate_init_bias -10.0 --query_loss_weight 2.0 --diffusion_K 4 --router_prior 0 --stream_ln 0
     # hybrid_all = the expert init itself; hybrid_soup<a> = per-stream weight
     # soup backbone + 0.<a> * (expert - backbone) on every part
     [[ -f ckpt/init/hybrid_all.ckpt ]] || ln -s duet_experts_init.ckpt ckpt/init/hybrid_all.ckpt

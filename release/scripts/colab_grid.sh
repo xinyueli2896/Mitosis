@@ -37,6 +37,10 @@ run_one() {
         # hyb_<parts>_ar<f>: hybrid init + SC_AR_FRAC=0.<f> drafts from the AR head
         local base=${fl%_ar*}; export SC_AR_FRAC="0.${fl##*_ar}"
         export INIT_CKPT="ckpt/init/hybrid_${base#hyb_}.ckpt"; frz=0
+    elif [[ "$fl" == a3init_* ]]; then
+        # a3init_<name>: duet_experts_a3 (dual local, shared LNs, no router
+        # prior), all local trained, from ckpt/init/<name>.ckpt
+        sys=duet_experts_a3; export INIT_CKPT="ckpt/init/${fl#a3init_}.ckpt"; frz=0
     elif [[ "$fl" == hyb_* ]]; then
         export INIT_CKPT="ckpt/init/hybrid_${fl#hyb_}.ckpt"; frz=0
     elif [[ ! "$fl" =~ ^[0-9]+$ ]]; then
