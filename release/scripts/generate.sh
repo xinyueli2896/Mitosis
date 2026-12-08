@@ -148,6 +148,9 @@ if [[ -d "$CKPT" ]]; then
     mapfile -t _found < <(ls "$CKPT"/*.ckpt 2>/dev/null)
     if [[ ${#_found[@]} -eq 1 ]]; then CKPT="${_found[0]}"; else CKPT="${CKPT%/}/"; fi
 fi
+# SCHED_OVERRIDE=ctc_c (or ctc_m, refine, ...): decode with that A3_SCHEDULE
+# instead of the system's default; outputs go to <id>_<schedule>.
+[[ -n "${SCHED_OVERRIDE:-}" ]] && ID="${ID}_${SCHED_OVERRIDE}"
 OUT="$OUT_ROOT/$ID"
 
 # The generators read whole folders, so a shard is a folder of links to
@@ -271,6 +274,7 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
         duet_jointmix|duet_prevmix|duet_v2mix) SCHED=joint; JOINT_MIX=0.5 ;;
         duet_k0|duet_prevk0|duet_v3rk0) SCHED=refine; REFINE_STEPS=0 ;;
     esac
+    SCHED="${SCHED_OVERRIDE:-$SCHED}"
     SHAPE=(--moe-num-experts 4 --moe-topk 2)
     [[ "$SYSTEM" == dense ]] && SHAPE=(--moe-num-experts 1 --moe-topk 1 --moe-intermediate-size 6144)
     MELCHORD_CP=4 A3_SCHEDULE=$SCHED A3_REFINE_STEPS=$REFINE_STEPS A3_FINAL_TEMP=1.0 A3_TOP_P=1.0 \
