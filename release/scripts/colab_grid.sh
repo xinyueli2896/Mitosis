@@ -29,8 +29,15 @@ run_one() {
     # a non-numeric variant is a system name run as the control, e.g.
     # "duet" = the Sep 24 paper Duet (both streams from the backbone copy,
     # SELF_COND_PROB=1.0 as in the submitted run)
-    [[ "$fl" =~ ^[0-9]+$ ]] || { sys=$fl; export SELF_COND_PROB=1.0; }
-    export FREEZE_LOCAL=$fl RUN_TAG="grid_fl$fl"
+    # "hyb_<parts>": duet_experts_a3p (all local trained) from the hybrid
+    # init ckpt/init/hybrid_<parts>.ckpt (make_hybrid_init.py)
+    local frz=$fl; unset INIT_CKPT
+    if [[ "$fl" == hyb_* ]]; then
+        export INIT_CKPT="ckpt/init/hybrid_${fl#hyb_}.ckpt"; frz=0
+    elif [[ ! "$fl" =~ ^[0-9]+$ ]]; then
+        sys=$fl; export SELF_COND_PROB=1.0
+    fi
+    export FREEZE_LOCAL=$frz RUN_TAG="grid_fl$fl"
     echo "[grid] $(date -u +%H:%M) FREEZE_LOCAL=$fl ($sys) start"
     bash scripts/train.sh "$sys" > "$REL/logs/grid_fl$fl.log" 2>&1 \
         && echo "[grid] FREEZE_LOCAL=$fl done" || echo "[grid] FREEZE_LOCAL=$fl FAILED (see logs/grid_fl$fl.log)"

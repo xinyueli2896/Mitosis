@@ -259,6 +259,11 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
         INIT="ckpt/init/duet_experts_a3p_prior${ROUTER_PRIOR:-4.0}_ln${STREAM_LN:-0}${DS_SUFFIX}_init.ckpt"
         A3ARCH=(--stream_ln "${STREAM_LN:-0}")
     fi
+    # INIT_CKPT=<path>: start from this init instead (it must exist and
+    # match the system's architecture, e.g. a make_hybrid_init.py output)
+    if [[ -n "${INIT_CKPT:-}" ]]; then
+        need "$INIT_CKPT" "INIT_CKPT does not exist"; INIT="$INIT_CKPT"
+    fi
     RUN_DIR="ckpt/m2c_duet_block_diffusion_v1.2_large_gnl12_${ABBR}_${TASK}${RUN_TAG:+_$RUN_TAG}_batch_$((BATCH_SIZE * NGPUS))_schedule"
     if [[ -f "$RUN_DIR/last.ckpt" ]]; then
         START="$RUN_DIR/last.ckpt"; echo "[train] resuming $START"
