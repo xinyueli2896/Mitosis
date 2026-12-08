@@ -27,6 +27,7 @@
 #   bash scripts/train.sh duet_experts    # Duet with each stream started from its own expert
 #   bash scripts/train.sh duet_experts_frozen  # duet_experts with both streams' local modules frozen
 #   bash scripts/train.sh duet_experts_a3      # Sep 24 A3 architecture, per-stream local modules (encoder frozen, decoder trained)
+#   bash scripts/train.sh duet_experts_a3p     # duet_experts_a3 + router prior (ROUTER_PRIOR=4), STREAM_LN=1 for per-stream LayerNorms
 #   bash scripts/train.sh dense           # Duet w/o MoE: one dense FFN of width 6144
 #   bash scripts/train.sh no_draft        # Duet w/o draft tokens
 #   bash scripts/train.sh xattn_only      # no_draft w/o MoE: gated cross-attention only
@@ -44,7 +45,7 @@
 # Knobs (environment): MAX_LR, LR_TOTAL_STEPS, BATCH_SIZE (per GPU),
 # RUN_TAG (run-name suffix), WANDB=1 (log to Weights & Biases).
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-SYSTEM="${1:?usage: train.sh duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|duet_experts_a3|expert_mel|expert_chord|dense|no_draft|xattn_only|ss_finetuned|ss_scratch}"
+SYSTEM="${1:?usage: train.sh duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|duet_experts_a3|duet_experts_a3p|expert_mel|expert_chord|dense|no_draft|xattn_only|ss_finetuned|ss_scratch}"
 system_id "$SYSTEM" >/dev/null
 
 NGPUS="$(n_gpus)"
@@ -60,7 +61,7 @@ launch() {   # launch <script.py> args...: python on one GPU, torchrun on severa
 wandb_flag() { [[ "${WANDB:-0}" == "1" ]] && echo "$1" || echo "$2"; }
 
 case "$SYSTEM" in
-duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|duet_experts_a3|dense)
+duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|duet_experts_a3|duet_experts_a3p|dense)
     # Both Duet streams read cp4 tensors: MAX_POLYPHONY is the tokenizer's
     # budget and MELCHORD_CP selects data/${DUET_DATA}_*_cp${MELCHORD_CP}_v2.pt.
     # The checkpoint does not record it, so keep the two in step.
@@ -97,7 +98,7 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
         EXPERTS=(--moe_num_experts 4 --moe_topk 2)
         ABBR=$SYSTEM; STEPS="${LR_TOTAL_STEPS:-50000}"; LIMIT_VAL=25
         case "$SYSTEM" in
-        duet_experts|duet_experts_frozen|duet_experts_a3)
+        duet_experts|duet_experts_frozen|duet_experts_a3|duet_experts_a3p)
             # The paper's Duet recipe, but each stream starts from its own
             # expert (expert_mel / expert_chord) instead of a copy of one
             # backbone: per-stream local modules and LayerNorms, half of
@@ -119,6 +120,15 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
                 # the global stack's shifting hidden states.
                 # FREEZE_LOCAL=0 trains all, 1 freezes all.
                 MB=0; TWO=(--dual_local 1 --freeze_local "${FREEZE_LOCAL:-2}")
+            fi
+            if [[ "$SYSTEM" == duet_experts_a3p ]]; then
+                # duet_experts_a3 + a learnable router prior (+ROUTER_PRIOR,
+                # default 4, on each stream's own half of the pool), so at
+                # step 0 each stream computes exactly its own expert instead
+                # of a random melody/chord FFN blend. STREAM_LN=1 also gives
+                # per-stream LayerNorms (default 0: shared, mean of both).
+                MB=1; TWO=(--dual_local 1 --freeze_local "${FREEZE_LOCAL:-2}")
+                [[ "${STREAM_LN:-0}" == 1 ]] && TWO+=(--stream_ln 1)
             fi ;;
         duet_stale)
             DRAFT=(--self_cond_prob 1.0 --sc_ar_frac 1.0 --sc_ar_free_run
@@ -244,6 +254,10 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
     [[ "$SYSTEM" == duet_experts* ]] && INIT="ckpt/init/duet_experts${DS_SUFFIX}_init.ckpt"   # both arms share it
     [[ "$SYSTEM" == duet_experts_a3 ]] && INIT="ckpt/init/duet_experts_a3${DS_SUFFIX}_init.ckpt"
     A3ARCH=(); [[ "$SYSTEM" == duet_experts_a3 ]] && A3ARCH=(--stream_ln 0 --router_prior 0)
+    if [[ "$SYSTEM" == duet_experts_a3p ]]; then
+        INIT="ckpt/init/duet_experts_a3p_prior${ROUTER_PRIOR:-4.0}_ln${STREAM_LN:-0}${DS_SUFFIX}_init.ckpt"
+        A3ARCH=(--stream_ln "${STREAM_LN:-0}")
+    fi
     RUN_DIR="ckpt/m2c_duet_block_diffusion_v1.2_large_gnl12_${ABBR}_${TASK}${RUN_TAG:+_$RUN_TAG}_batch_$((BATCH_SIZE * NGPUS))_schedule"
     if [[ -f "$RUN_DIR/last.ckpt" ]]; then
         START="$RUN_DIR/last.ckpt"; echo "[train] resuming $START"
