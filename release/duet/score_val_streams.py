@@ -95,6 +95,52 @@ def report(name, s, losses):
               f'| P(other program) AR {r["ar_poprog_"+sx]:.3f} query {r["q_poprog_"+sx]:.3f}')
 
 
+def attach_routing(net):
+    """Per layer, the share of each stream's top-k expert slots that land
+    in the OTHER stream's half of the pool (experts [0, E/2) come from
+    the melody expert, [E/2, E) from the chord expert in duet_experts*;
+    for the paper A3 all four are copies of one FFN, so the number only
+    describes routing there)."""
+    stats = []
+    for li, layer in enumerate(getattr(net, 'global_layers', [])):
+        ffn = getattr(layer, 'ffn', None)
+        if ffn is None or not hasattr(ffn, 'num_experts') or ffn.num_experts < 2:
+            continue
+        st = {'layer': li, 'm': [0.0, 0.0], 'c': [0.0, 0.0]}
+        orig = ffn.forward
+
+        def wrapped(x, *a, _orig=orig, _ffn=ffn, _st=st, **kw):
+            out = _orig(x, *a, **kw)
+            ids = kw.get('modality_ids', a[0] if a else None)
+            probs = getattr(_ffn, '_last_routing_probs', None)
+            if ids is not None and probs is not None:
+                E, k = _ffn.num_experts, _ffn.topk
+                B, L, _ = probs.shape
+                ids = ids.to(probs.device).long()
+                if ids.dim() == 1:
+                    ids = ids.unsqueeze(0).expand(B, L)
+                top = probs.topk(k, dim=-1).indices                    # [B, L, k]
+                in_c_half = (top >= E // 2).float().mean(-1)           # [B, L]
+                for mod, key, other in ((0, 'm', in_c_half), (1, 'c', 1 - in_c_half)):
+                    sel = ids == mod
+                    _st[key][0] += float(other[sel].sum()); _st[key][1] += float(sel.sum())
+            return out
+        ffn.forward = wrapped
+        stats.append(st)
+    return stats
+
+
+def report_routing(stats):
+    if not stats:
+        return
+    f = lambda v: v[0] / v[1] if v[1] else float('nan')
+    m = ' '.join(f'{f(st["m"]):.2f}' for st in stats)
+    c = ' '.join(f'{f(st["c"]):.2f}' for st in stats)
+    print(f'[score]   routing, share of top-k slots in the OTHER stream\'s expert half, per layer:')
+    print(f'[score]     melody tokens -> chord-expert FFNs: {m}')
+    print(f'[score]     chord tokens -> melody-expert FFNs: {c}')
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--ckpt', action='append', required=True)
@@ -128,6 +174,7 @@ def main():
             cap['x'], cap['tq'], cap['out'] = x, kw.get('T_query'), out
             return out
         net.forward = fwd
+        route = attach_routing(net)
 
         random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
         val = FramedDataset(mod_b, TRAIN_LENGTH, args.batch_size, split='val',
@@ -147,6 +194,7 @@ def main():
                 accumulate(s, cap['x'], cap['out'][0], cap['out'][1], cap['tq'],
                            pad, eos, warn=(bi == 0))
         report(os.path.basename(path), s, losses)
+        report_routing(route)
         del net; torch.cuda.empty_cache()
 
 
