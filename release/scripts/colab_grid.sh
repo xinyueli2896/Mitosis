@@ -34,6 +34,16 @@ run_one() {
     local frz=$fl; unset INIT_CKPT
     unset SC_AR_FRAC DUAL_LOCAL
     export STREAM_LN=1 ROUTER_PRIOR=4.0
+    local tag=$fl
+    # <variant>_sc<d>: SELF_COND_PROB=0.<d> (_sc10 = 1.0), e.g. duet_sc10,
+    # hyb_all_sc5. Without it every variant runs SELF_COND_PROB=1.0 (the
+    # plain `duet` control also: train.sh honours SELF_COND_PROB since
+    # Dec 9; before that its control ran 0.5).
+    export SELF_COND_PROB=1.0
+    if [[ "$fl" =~ ^(.+)_sc([0-9]+)$ ]]; then
+        fl=${BASH_REMATCH[1]}
+        export SELF_COND_PROB=$([[ ${BASH_REMATCH[2]} == 10 ]] && echo 1.0 || echo "0.${BASH_REMATCH[2]}")
+    fi
     if [[ "$fl" == hyb_*_ar* ]]; then
         # hyb_<parts>_ar<f>: hybrid init + SC_AR_FRAC=0.<f> drafts from the AR head
         local base=${fl%_ar*}; export SC_AR_FRAC="0.${fl##*_ar}"
@@ -58,13 +68,13 @@ run_one() {
     elif [[ "$fl" == hyb_* ]]; then
         export INIT_CKPT="ckpt/init/hybrid_${fl#hyb_}.ckpt"; frz=0
     elif [[ ! "$fl" =~ ^[0-9]+$ ]]; then
-        sys=$fl; export SELF_COND_PROB=1.0
+        sys=$fl
     fi
-    export FREEZE_LOCAL=$frz RUN_TAG="grid_fl$fl"
-    echo "[grid] $(date -u +%H:%M) FREEZE_LOCAL=$fl ($sys) start"
-    bash scripts/train.sh "$sys" > "$REL/logs/grid_fl$fl.log" 2>&1 \
-        && echo "[grid] FREEZE_LOCAL=$fl done" || echo "[grid] FREEZE_LOCAL=$fl FAILED (see logs/grid_fl$fl.log)"
-    rm -f "$D"/ckpt/*grid_fl${fl}_batch*/*.ckpt   # only the val_gen output is needed
+    export FREEZE_LOCAL=$frz RUN_TAG="grid_fl$tag"
+    echo "[grid] $(date -u +%H:%M) FREEZE_LOCAL=$tag ($sys, SELF_COND_PROB=$SELF_COND_PROB) start"
+    bash scripts/train.sh "$sys" > "$REL/logs/grid_fl$tag.log" 2>&1 \
+        && echo "[grid] FREEZE_LOCAL=$tag done" || echo "[grid] FREEZE_LOCAL=$tag FAILED (see logs/grid_fl$tag.log)"
+    rm -f "$D"/ckpt/*grid_fl${tag}_batch*/*.ckpt   # only the val_gen output is needed
     mirror || true
 }
 

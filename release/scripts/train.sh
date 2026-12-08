@@ -90,7 +90,9 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
     # does (local_sampling, temperature 1), drawn from a frozen copy of
     # the model refreshed every STALE_EVERY steps; no drafts before the
     # first refresh.
-    DRAFT=(--self_cond_prob 0.5)
+    # SELF_COND_PROB: share of unmasked slots holding a draft (default 0.5;
+    # the duet_experts* systems default to 1.0)
+    DRAFT=(--self_cond_prob "${SELF_COND_PROB:-0.5}")
     MRQL=0      # --mask_revealed_query_loss
     QP=1        # --query_pairs
     MB=0        # --moe_modality_bias
