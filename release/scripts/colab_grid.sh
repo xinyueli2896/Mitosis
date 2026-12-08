@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Local enc/dec variant grid for the expert Duet (melody dropout hunt), on one
+# Colab GPU, one variant after another. Each variant is a short duet_experts_a3p
+# run (router prior 4, stream LN) with free-running val generation every
+# VAL_GEN_EVERY steps (duet/val_generate.py: melody density / silent bars /
+# repetition vs ground truth, MIDIs under duet/temp/val_gen/<run>/).
+#
+#   bash scripts/colab_grid.sh run       # background: all variants in VARIANTS order
+#   bash scripts/colab_grid.sh summary   # metrics table from every variant so far
+#   bash scripts/colab_grid.sh mirror    # copy val_gen MIDIs + metrics + logs to Drive
+#
+# VARIANTS = FREEZE_LOCAL values: 2 = embedding+encoder frozen, decoder trained
+# (A3exp24 setting), 0 = all local modules trained, 1 = all frozen.
+# Knobs: VARIANTS ("2 0 1"), STEPS (2000), VAL_GEN_EVERY (500), BATCH_SIZE (8),
+#   MAX_LR (7e-5), PRECISION (16-mixed: T4 has no bf16; use bf16-mixed on A100/L4).
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+REL="$PWD"; D="$REL/duet"
+VARIANTS="${VARIANTS:-2 0 1}"
+export BATCH_SIZE="${BATCH_SIZE:-8}" MAX_LR="${MAX_LR:-7e-5}" LR_TOTAL_STEPS="${STEPS:-2000}"
+export VAL_GEN_EVERY="${VAL_GEN_EVERY:-500}" PRECISION="${PRECISION:-16-mixed}"
+export STREAM_LN=1 ROUTER_PRIOR=4.0 CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+DRIVE="${DRIVE:-/content/drive/MyDrive/duet_experts_grid}"
+mkdir -p "$REL/logs"
+
+run_one() {
+    local fl=$1
+    export FREEZE_LOCAL=$fl RUN_TAG="grid_fl$fl"
+    echo "[grid] $(date -u +%H:%M) FREEZE_LOCAL=$fl start"
+    bash scripts/train.sh duet_experts_a3p > "$REL/logs/grid_fl$fl.log" 2>&1 \
+        && echo "[grid] FREEZE_LOCAL=$fl done" || echo "[grid] FREEZE_LOCAL=$fl FAILED (see logs/grid_fl$fl.log)"
+    rm -f "$D"/ckpt/*grid_fl${fl}_batch*/*.ckpt   # only the val_gen output is needed
+    mirror || true
+}
+
+summary() {
+    local m
+    for m in "$D"/temp/val_gen/*grid_fl*/metrics.jsonl; do
+        [[ -f "$m" ]] || continue
+        echo "== $(basename "$(dirname "$m")" | grep -o 'grid_fl[0-9]')"
+        python - "$m" <<'PY'
+import json, sys
+for line in open(sys.argv[1]):
+    r = json.loads(line); s = r.get('step')
+    print(f"step {s:>5}  " + '  '.join(f"{k.split('/')[-1]} {v:.3f}" for k, v in r.items() if k != 'step'))
+PY
+    done
+}
+
+mirror() {
+    mountpoint -q /content/drive 2>/dev/null || { echo "[mirror] Drive not mounted"; return 0; }
+    mkdir -p "$DRIVE"
+    cp -r "$D"/temp/val_gen/*grid_fl* "$DRIVE/" 2>/dev/null || true
+    cp "$REL"/logs/grid_*.log "$DRIVE/" 2>/dev/null || true
+    echo "[mirror] -> $DRIVE"
+}
+
+case "${1:?usage: colab_grid.sh run|summary|mirror}" in
+    run)
+        if [[ "${_GRID_FG:-}" != 1 ]]; then
+            _GRID_FG=1 setsid nohup bash "$0" run >> "$REL/logs/grid.log" 2>&1 < /dev/null &
+            echo "[grid] started (pid $!), log logs/grid.log"; exit 0
+        fi
+        for fl in $VARIANTS; do run_one "$fl"; done
+        summary ;;
+    summary) summary ;;
+    mirror) mirror ;;
+esac

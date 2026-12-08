@@ -168,6 +168,15 @@ class ValGenerate:
         outer = self
 
         class _CB(L.Callback):
+            def on_train_start(self, trainer, pl_module):
+                # step-0 baseline (the init), only on a fresh start
+                if outer.every > 0 and trainer.is_global_zero and int(trainer.global_step) == 0:
+                    outer._last = 0
+                    try:
+                        outer.run(pl_module, 0, trainer.logger)
+                    except Exception as e:
+                        print(f'[val_gen] failed at step 0: {e!r}', flush=True)
+
             def on_validation_epoch_end(self, trainer, pl_module):
                 step = int(trainer.global_step)
                 if trainer.sanity_checking or not trainer.is_global_zero:
