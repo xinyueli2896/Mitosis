@@ -155,9 +155,10 @@ OUT="$OUT_ROOT/$ID"
 # Outputs still go to $OUT; finished songs are skipped there as usual.
 # SONG_LIMIT=N: only the first N songs (sorted, before sharding), e.g.
 # for a trial listen; a later full run skips them as finished.
+# SONG_IDS="026 096": exactly these songs (applied before SONG_LIMIT).
 PDIR="$PROMPTS"
-if [[ -n "${SHARD:-}" || -n "${SONG_LIMIT:-}" ]]; then
-    _tag="${SHARD:-all}"; _tag="${_tag/\//of}${SONG_LIMIT:+_first$SONG_LIMIT}"
+if [[ -n "${SHARD:-}" || -n "${SONG_LIMIT:-}" || -n "${SONG_IDS:-}" ]]; then
+    _tag="${SHARD:-all}"; _tag="${_tag/\//of}${SONG_LIMIT:+_first$SONG_LIMIT}${SONG_IDS:+_ids$(tr -d ' ' <<< "$SONG_IDS")}"
     PDIR="$PROMPTS/shards/${SYSTEM}_${_tag}"
     mkdir -p "$PDIR"
     for sub in mel $MEL_SUB $CHORD_SUB merged_tagged; do
@@ -165,6 +166,7 @@ if [[ -n "${SHARD:-}" || -n "${SONG_LIMIT:-}" ]]; then
         find "$PDIR/$sub" -maxdepth 1 -name '*.mid' -type l -delete
     done
     _all=$(for f in "$PROMPTS"/mel/*.mid; do basename "$f" .mid; done)
+    [[ -n "${SONG_IDS:-}" ]] && _all=$(tr ' ' '\n' <<< "$SONG_IDS" | grep -Fxf - <<< "$_all")
     [[ -n "${SONG_LIMIT:-}" ]] && _all=$(head -n "$SONG_LIMIT" <<< "$_all")
     SONGS=$(shard $_all)
     for s in $SONGS; do
