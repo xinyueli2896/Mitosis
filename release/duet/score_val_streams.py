@@ -17,102 +17,124 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from cp_transformer_m2c_duet_block_diffusion_inference import load_model
-from cp_transformer_m2c_moe import FramedDataset, TRAIN_LENGTH
-from ckpt_utils import resolve_best_ckpt
-from tasks import get_task
-
-p = argparse.ArgumentParser()
-p.add_argument('--ckpt', action='append', required=True)
-p.add_argument('--task', default='melchord')
-p.add_argument('--n_batches', type=int, default=25)
-p.add_argument('--batch_size', type=int, default=8)
-p.add_argument('--seed', type=int, default=0)
-args = p.parse_args()
-
-task = get_task(args.task)
-mod_a, mod_b = task.mod_a_path, task.mod_b_path
-db_map = os.path.splitext(mod_b)[0] + '.downbeats.pt'
-dev = 'cuda'
+KEYS = ('ar_ce_m', 'ar_ce_c', 'q_ce_m', 'q_ce_c',
+        'empty_m', 'empty_c', 'ar_pempty_m', 'ar_pempty_c',
+        'q_empty_m', 'q_empty_c', 'q_pempty_m', 'q_pempty_c')
 
 
 def stats_init():
-    return {k: [0.0, 0.0] for k in (
-        'ar_ce_m', 'ar_ce_c', 'q_ce_m', 'q_ce_c',
-        'empty_m', 'empty_c', 'ar_pempty_m', 'ar_pempty_c',
-        'q_empty_m', 'q_empty_c', 'q_pempty_m', 'q_pempty_c')}
+    return {k: [0.0, 0.0] for k in KEYS}
 
 
 def add(s, k, total, n):
     s[k][0] += float(total); s[k][1] += float(n)
 
 
-for ck in args.ckpt:
-    path = resolve_best_ckpt(ck)
-    print(f'\n=== {path}')
-    net = load_model(path, model_size='large', moe_num_experts=4, moe_topk=2)
-    net = net.to(dev).eval()
-    tok = net.tokenizer
-    pad, eos = tok.pad_token, tok.eos_token
-    cap = {}
-    orig_forward = net.forward
+def accumulate(s, x, ar_logits, q_logits, tq, pad, eos, warn=False):
+    """x: [B, L, S] interleaved targets (even frames melody); ar_logits:
+    the model's AR logits, [B*L, S, V] (local_decode output) or
+    [B, L, S, V]; q_logits: [B*2Q, S, V] or [B, 2Q, S, V]; tq: the query
+    frame indices (pairs [mel t, chord t] in order)."""
+    B, L, S = x.shape
+    V = ar_logits.shape[-1]
+    ar = ar_logits.float().reshape(B, L, S, V)
+    ce = F.cross_entropy(ar.reshape(-1, V), x.reshape(-1), ignore_index=pad,
+                         reduction='none').view(B, L, S)
+    content = ((x != pad) & (x != eos)).float()
+    p0 = torch.softmax(ar[:, :, 0], -1)[..., eos]                   # [B, L]
+    real = (x[:, :, 0] != pad).float()
+    empty = (x[:, :, 0] == eos).float() * real
+    for par, sx in ((0, 'm'), (1, 'c')):
+        sl = slice(par, None, 2)
+        add(s, 'ar_ce_' + sx, (ce[:, sl] * content[:, sl]).sum(), content[:, sl].sum())
+        add(s, 'empty_' + sx, empty[:, sl].sum(), real[:, sl].sum())
+        add(s, 'ar_pempty_' + sx, (p0[:, sl] * real[:, sl]).sum(), real[:, sl].sum())
+    if q_logits is None or tq is None:
+        return
+    tq = [int(t) for t in (tq if isinstance(tq, (list, tuple)) else [tq])]
+    tgt = torch.cat([x[:, 2 * t:2 * t + 2] for t in tq], dim=1)          # [B, 2Q, S]
+    if q_logits.numel() != tgt.numel() * V:
+        if warn:
+            print(f'[warn] query logits {tuple(q_logits.shape)} vs targets {tuple(tgt.shape)}: skipped')
+        return
+    q = q_logits.float().reshape(B, tgt.shape[1], S, V)
+    qce = F.cross_entropy(q.reshape(-1, V), tgt.reshape(-1), ignore_index=pad,
+                          reduction='none').view(tgt.shape)
+    qcont = ((tgt != pad) & (tgt != eos)).float()
+    qp0 = torch.softmax(q[:, :, 0], -1)[..., eos]
+    qreal = (tgt[:, :, 0] != pad).float()
+    qempty = (tgt[:, :, 0] == eos).float() * qreal
+    for par, sx in ((0, 'm'), (1, 'c')):
+        sl = slice(par, None, 2)
+        add(s, 'q_ce_' + sx, (qce[:, sl] * qcont[:, sl]).sum(), qcont[:, sl].sum())
+        add(s, 'q_empty_' + sx, qempty[:, sl].sum(), qreal[:, sl].sum())
+        add(s, 'q_pempty_' + sx, (qp0[:, sl] * qreal[:, sl]).sum(), qreal[:, sl].sum())
 
-    def fwd(x, *a, **kw):
-        out = orig_forward(x, *a, **kw)
-        cap['x'], cap['tq'], cap['out'] = x, kw.get('T_query'), out
-        return out
-    net.forward = fwd
 
-    random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
-    val = FramedDataset(mod_b, TRAIN_LENGTH, args.batch_size, split='val',
-                        mel_path=mod_a, downbeat_path=db_map)
-    s = stats_init(); losses = []
-    with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16):
-        for bi, batch in enumerate(val):
-            if bi >= args.n_batches:
-                break
-            batch = [b.to(dev) if torch.is_tensor(b) else b for b in batch]
-            loss, _ = net.loss(*batch)
-            losses.append(float(loss))
-            x = cap['x']; ar_logits, q_logits = cap['out'][0], cap['out'][1]
-            B, L, S = x.shape
-            # AR head: per stream (even frames melody, odd chord)
-            ce = F.cross_entropy(ar_logits.float().reshape(-1, ar_logits.shape[-1]),
-                                 x.reshape(-1), ignore_index=pad,
-                                 reduction='none').view(B, L, S)
-            content = ((x != pad) & (x != eos)).float()
-            p0 = torch.softmax(ar_logits[:, :, 0].float(), -1)[..., eos]   # [B, L]
-            real = (x[:, :, 0] != pad).float()
-            empty = (x[:, :, 0] == eos).float() * real
-            for par, sx in ((0, 'm'), (1, 'c')):
-                sl = slice(par, None, 2)
-                add(s, 'ar_ce_' + sx, (ce[:, sl] * content[:, sl]).sum(), content[:, sl].sum())
-                add(s, 'empty_' + sx, empty[:, sl].sum(), real[:, sl].sum())
-                add(s, 'ar_pempty_' + sx, (p0[:, sl] * real[:, sl]).sum(), real[:, sl].sum())
-            # query slots: [mel t, chord t] for t in tq
-            tq = cap['tq']
-            if q_logits is not None and tq is not None:
-                tq = [int(t) for t in (tq if isinstance(tq, (list, tuple)) else [tq])]
-                tgt = torch.cat([x[:, 2 * t:2 * t + 2] for t in tq], dim=1)   # [B, 2Q, S]
-                if q_logits.shape[1] == tgt.shape[1]:
-                    qce = F.cross_entropy(q_logits.float().reshape(-1, q_logits.shape[-1]),
-                                          tgt.reshape(-1), ignore_index=pad,
-                                          reduction='none').view(tgt.shape)
-                    qcont = ((tgt != pad) & (tgt != eos)).float()
-                    qp0 = torch.softmax(q_logits[:, :, 0].float(), -1)[..., eos]
-                    qreal = (tgt[:, :, 0] != pad).float()
-                    qempty = (tgt[:, :, 0] == eos).float() * qreal
-                    for par, sx in ((0, 'm'), (1, 'c')):
-                        sl = slice(par, None, 2)
-                        add(s, 'q_ce_' + sx, (qce[:, sl] * qcont[:, sl]).sum(), qcont[:, sl].sum())
-                        add(s, 'q_empty_' + sx, qempty[:, sl].sum(), qreal[:, sl].sum())
-                        add(s, 'q_pempty_' + sx, (qp0[:, sl] * qreal[:, sl]).sum(), qreal[:, sl].sum())
-                elif bi == 0:
-                    print(f'[warn] query logits {tuple(q_logits.shape)} vs targets {tuple(tgt.shape)}: skipped')
+
+def report(name, s, losses):
     r = {k: (v[0] / v[1] if v[1] else float('nan')) for k, v in s.items()}
-    print(f'[score] {os.path.basename(path)}  val_loss {np.mean(losses):.5f} over {len(losses)} batches')
-    for sx, name in (('m', 'melody'), ('c', 'chord')):
-        print(f'[score]   {name:6s}  AR content CE {r["ar_ce_"+sx]:.4f}  query content CE {r["q_ce_"+sx]:.4f}  '
+    print(f'[score] {name}  val_loss {np.mean(losses):.5f} over {len(losses)} batches')
+    for sx, lab in (('m', 'melody'), ('c', 'chord')):
+        print(f'[score]   {lab:6s}  AR content CE {r["ar_ce_"+sx]:.4f}  query content CE {r["q_ce_"+sx]:.4f}  '
               f'| empty frames: data {r["empty_"+sx]:.3f}  AR P(empty) {r["ar_pempty_"+sx]:.3f}  '
               f'query: data {r["q_empty_"+sx]:.3f}  P(empty) {r["q_pempty_"+sx]:.3f}')
-    del net; torch.cuda.empty_cache()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--ckpt', action='append', required=True)
+    p.add_argument('--task', default='melchord')
+    p.add_argument('--n_batches', type=int, default=25)
+    p.add_argument('--batch_size', type=int, default=8)
+    p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--device', default='cuda')
+    args = p.parse_args()
+
+    from cp_transformer_m2c_duet_block_diffusion_inference import load_model
+    from cp_transformer_m2c_moe import FramedDataset, TRAIN_LENGTH
+    from ckpt_utils import resolve_best_ckpt
+    from tasks import get_task
+
+    task = get_task(args.task)
+    mod_a, mod_b = task.mod_a_path, task.mod_b_path
+    db_map = os.path.splitext(mod_b)[0] + '.downbeats.pt'
+    dev = args.device
+    for ck in args.ckpt:
+        path = resolve_best_ckpt(ck)
+        print(f'\n=== {path}', flush=True)
+        net = load_model(path, model_size='large', moe_num_experts=4, moe_topk=2)
+        net = net.to(dev).eval()
+        pad, eos = net.tokenizer.pad_token, net.tokenizer.eos_token
+        cap = {}
+        orig_forward = net.forward
+
+        def fwd(x, *a, **kw):
+            out = orig_forward(x, *a, **kw)
+            cap['x'], cap['tq'], cap['out'] = x, kw.get('T_query'), out
+            return out
+        net.forward = fwd
+
+        random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
+        val = FramedDataset(mod_b, TRAIN_LENGTH, args.batch_size, split='val',
+                            mel_path=mod_a, downbeat_path=db_map)
+        s = stats_init(); losses = []
+        with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16, enabled=dev.startswith('cuda')):
+            for bi, batch in enumerate(val):
+                if bi >= args.n_batches:
+                    break
+                batch = [b.to(dev) if torch.is_tensor(b) else b for b in batch]
+                loss, _ = net.loss(*batch)
+                losses.append(float(loss))
+                if bi == 0:
+                    print(f'[shapes] x {tuple(cap["x"].shape)} ar {tuple(cap["out"][0].shape)} '
+                          f'query {tuple(cap["out"][1].shape) if cap["out"][1] is not None else None} '
+                          f'tq {cap["tq"]}', flush=True)
+                accumulate(s, cap['x'], cap['out'][0], cap['out'][1], cap['tq'],
+                           pad, eos, warn=(bi == 0))
+        report(os.path.basename(path), s, losses)
+        del net; torch.cuda.empty_cache()
+
+
+if __name__ == '__main__':
+    main()
