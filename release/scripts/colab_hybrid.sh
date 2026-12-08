@@ -43,6 +43,12 @@ build() {
             --gate_init_bias -10.0 --query_loss_weight 2.0 --diffusion_K 4 \
             --dual_local ${c:0:1} --stream_ln ${c:1:1} --router_prior $([[ ${c:2:1} == 1 ]] && echo 4.0 || echo 0)
     done
+    # sl_<mode>: the expert init with ONE shared local model (mode backbone,
+    # mean, melody or chord; SL="backbone mean"), grid variants sl_*
+    for m in ${SL-}; do
+        [[ -f ckpt/init/sl_$m.ckpt ]] || python make_shared_local_init.py --src ckpt/init/duet_experts_init.ckpt \
+            --backbone "$BB" --local "$m" --output ckpt/init/sl_$m.ckpt
+    done
     # hybrid_all = the expert init itself; hybrid_soup<a> = per-stream weight
     # soup backbone + 0.<a> * (expert - backbone) on every part
     [[ -f ckpt/init/hybrid_all.ckpt ]] || ln -s duet_experts_init.ckpt ckpt/init/hybrid_all.ckpt

@@ -49,6 +49,11 @@ run_one() {
         local c=${fl#bbx_}
         export INIT_CKPT="ckpt/init/$fl.ckpt" DUAL_LOCAL=${c:0:1} STREAM_LN=${c:1:1}
         export ROUTER_PRIOR=$([[ ${c:2:1} == 1 ]] && echo 4.0 || echo 0); frz=0
+    elif [[ "$fl" == sl_* ]]; then
+        # sl_<mode>: expert init with one shared local model
+        # (make_shared_local_init.py), a3p with DUAL_LOCAL=0, stream LN,
+        # router prior 4, all local trained
+        export INIT_CKPT="ckpt/init/$fl.ckpt" DUAL_LOCAL=0; frz=0
     elif [[ "$fl" == hyb_* ]]; then
         export INIT_CKPT="ckpt/init/hybrid_${fl#hyb_}.ckpt"; frz=0
     elif [[ ! "$fl" =~ ^[0-9]+$ ]]; then
