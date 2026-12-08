@@ -53,28 +53,33 @@ def show(tag, path):
         p, c, span = dens(notes)
         print(f'  {tag:28s} {name:12s} prompt {p:5.1f}/bar  cont {c:5.1f}/bar over {span:5.1f} bars  ({len(notes)} notes)')
 
-*roots, prompts = sys.argv[1:]
-for root in roots:
-    print(f'== {root}')
-    songs = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)) and d != 'prompts')
-    if os.environ.get('SONGS'):
-        songs = songs[:int(os.environ['SONGS'])]
-    ratios = []
-    for song in songs:
-        if os.environ.get('QUIET') != '1':
-            print(song)
-        gt = None
-        for sub in ('mel', 'chord'):
-            for f in glob.glob(os.path.join(prompts, sub + '*', song + '.mid'))[:1]:
-                show('GT ' + sub, f)
-                if sub == 'mel':
-                    gt = dens(melody(f))[1]
-        for f in sorted(glob.glob(os.path.join(root, song, '**', '*.mid'), recursive=True)):
-            show(os.path.relpath(f, os.path.join(root, song)), f)
-            if gt:
-                ratios.append(dens(melody(f))[1] / gt)
-    if ratios:
-        ratios.sort()
-        print(f'[summary] {root}: {len(ratios)} samples, melody continuation density / ground truth: '
-              f'mean {sum(ratios)/len(ratios):.2f}, median {ratios[len(ratios)//2]:.2f}, '
-              f'under 0.5: {sum(r < 0.5 for r in ratios)}')
+def main():
+    *roots, prompts = sys.argv[1:]
+    for root in roots:
+        print(f'== {root}')
+        songs = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)) and d != 'prompts')
+        if os.environ.get('SONGS'):
+            songs = songs[:int(os.environ['SONGS'])]
+        ratios = []
+        for song in songs:
+            if os.environ.get('QUIET') != '1':
+                print(song)
+            gt = None
+            for sub in ('mel', 'chord'):
+                for f in glob.glob(os.path.join(prompts, sub + '*', song + '.mid'))[:1]:
+                    show('GT ' + sub, f)
+                    if sub == 'mel':
+                        gt = dens(melody(f))[1]
+            for f in sorted(glob.glob(os.path.join(root, song, '**', '*.mid'), recursive=True)):
+                show(os.path.relpath(f, os.path.join(root, song)), f)
+                if gt:
+                    ratios.append(dens(melody(f))[1] / gt)
+        if ratios:
+            ratios.sort()
+            print(f'[summary] {root}: {len(ratios)} samples, melody continuation density / ground truth: '
+                  f'mean {sum(ratios)/len(ratios):.2f}, median {ratios[len(ratios)//2]:.2f}, '
+                  f'under 0.5: {sum(r < 0.5 for r in ratios)}')
+
+
+if __name__ == '__main__':
+    main()
