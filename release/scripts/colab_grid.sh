@@ -10,7 +10,8 @@
 #   bash scripts/colab_grid.sh mirror    # copy val_gen MIDIs + metrics + logs to Drive
 #
 # VARIANTS = FREEZE_LOCAL values: 2 = embedding+encoder frozen, decoder trained
-# (A3exp24 setting), 0 = all local modules trained, 1 = all frozen.
+# (A3exp24 setting), 0 = all local modules trained, 1 = all frozen;
+# a system name (e.g. duet = Sep 24 paper Duet) runs that system as a control.
 # Knobs: VARIANTS ("2 0 1"), STEPS (2000), VAL_GEN_EVERY (500), BATCH_SIZE (8),
 #   MAX_LR (7e-5), PRECISION (16-mixed: T4 has no bf16; use bf16-mixed on A100/L4).
 set -euo pipefail
@@ -24,10 +25,14 @@ DRIVE="${DRIVE:-/content/drive/MyDrive/duet_experts_grid}"
 mkdir -p "$REL/logs"
 
 run_one() {
-    local fl=$1
+    local fl=$1 sys=duet_experts_a3p
+    # a non-numeric variant is a system name run as the control, e.g.
+    # "duet" = the Sep 24 paper Duet (both streams from the backbone copy,
+    # SELF_COND_PROB=1.0 as in the submitted run)
+    [[ "$fl" =~ ^[0-9]+$ ]] || { sys=$fl; export SELF_COND_PROB=1.0; }
     export FREEZE_LOCAL=$fl RUN_TAG="grid_fl$fl"
-    echo "[grid] $(date -u +%H:%M) FREEZE_LOCAL=$fl start"
-    bash scripts/train.sh duet_experts_a3p > "$REL/logs/grid_fl$fl.log" 2>&1 \
+    echo "[grid] $(date -u +%H:%M) FREEZE_LOCAL=$fl ($sys) start"
+    bash scripts/train.sh "$sys" > "$REL/logs/grid_fl$fl.log" 2>&1 \
         && echo "[grid] FREEZE_LOCAL=$fl done" || echo "[grid] FREEZE_LOCAL=$fl FAILED (see logs/grid_fl$fl.log)"
     rm -f "$D"/ckpt/*grid_fl${fl}_batch*/*.ckpt   # only the val_gen output is needed
     mirror || true
