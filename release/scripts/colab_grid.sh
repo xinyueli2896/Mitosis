@@ -32,7 +32,8 @@ run_one() {
     # "hyb_<parts>": duet_experts_a3p (all local trained) from the hybrid
     # init ckpt/init/hybrid_<parts>.ckpt (make_hybrid_init.py)
     local frz=$fl; unset INIT_CKPT
-    unset SC_AR_FRAC
+    unset SC_AR_FRAC DUAL_LOCAL
+    export STREAM_LN=1 ROUTER_PRIOR=4.0
     if [[ "$fl" == hyb_*_ar* ]]; then
         # hyb_<parts>_ar<f>: hybrid init + SC_AR_FRAC=0.<f> drafts from the AR head
         local base=${fl%_ar*}; export SC_AR_FRAC="0.${fl##*_ar}"
@@ -41,6 +42,13 @@ run_one() {
         # a3init_<name>: duet_experts_a3 (dual local, shared LNs, no router
         # prior), all local trained, from ckpt/init/<name>.ckpt
         sys=duet_experts_a3; export INIT_CKPT="ckpt/init/${fl#a3init_}.ckpt"; frz=0
+    elif [[ "$fl" == bbx_* ]]; then
+        # bbx_<d><l><p>: duet_experts_a3p from ckpt/init/bbx_<d><l><p>.ckpt
+        # (backbone in both streams; DUAL_LOCAL=d, STREAM_LN=l, router
+        # prior 4*p), all local trained -- one architecture factor at a time
+        local c=${fl#bbx_}
+        export INIT_CKPT="ckpt/init/$fl.ckpt" DUAL_LOCAL=${c:0:1} STREAM_LN=${c:1:1}
+        export ROUTER_PRIOR=$([[ ${c:2:1} == 1 ]] && echo 4.0 || echo 0); frz=0
     elif [[ "$fl" == hyb_* ]]; then
         export INIT_CKPT="ckpt/init/hybrid_${fl#hyb_}.ckpt"; frz=0
     elif [[ ! "$fl" =~ ^[0-9]+$ ]]; then

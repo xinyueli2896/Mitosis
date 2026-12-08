@@ -131,7 +131,11 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
                 # step 0 each stream computes exactly its own expert instead
                 # of a random melody/chord FFN blend. STREAM_LN=1 also gives
                 # per-stream LayerNorms (default 0: shared, mean of both).
-                MB=1; TWO=(--dual_local 1 --freeze_local "${FREEZE_LOCAL:-2}")
+                # DUAL_LOCAL=0 (architecture ablations from a backbone-copy
+                # init only): one shared local model; ROUTER_PRIOR=0 drops
+                # the router bias parameter (MB=0)
+                MB=1; TWO=(--dual_local "${DUAL_LOCAL:-1}" --freeze_local "${FREEZE_LOCAL:-2}")
+                [[ "${ROUTER_PRIOR:-4.0}" =~ ^0(\.0*)?$ ]] && MB=0
                 [[ "${STREAM_LN:-0}" == 1 ]] && TWO+=(--stream_ln 1)
             fi ;;
         duet_stale)

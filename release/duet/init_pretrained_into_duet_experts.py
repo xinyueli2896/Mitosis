@@ -115,6 +115,11 @@ def main():
     ap.add_argument('--stream_ln', type=int, default=1,
                     help='1: per-stream LayerNorms; 0: the Sep 24 shared '
                          'LayerNorms, initialised to the mean of both experts\'')
+    ap.add_argument('--dual_local', type=int, default=1,
+                    help='1: per-stream local modules (each from its expert); '
+                         '0: one shared local model, which needs the two '
+                         'experts\' local modules to be identical (e.g. the '
+                         'backbone in both streams, for architecture ablations)')
     ap.add_argument('--seed', type=int, default=0)
     args = ap.parse_args()
     E = args.moe_num_experts
@@ -140,7 +145,7 @@ def main():
             diffusion_K=args.diffusion_K,
             moe_modality_gates=True,
             moe_modality_bias=bool(args.router_prior),
-            dual_local=True, stream_ln=bool(args.stream_ln),
+            dual_local=bool(args.dual_local), stream_ln=bool(args.stream_ln),
         )
 
     net = build()
@@ -165,7 +170,15 @@ def main():
         n_local = n_glob = 0
         for k, v in sd.items():
             if k.startswith(LOCAL):
-                put(k if stream == 0 else k.replace('.', '_c.', 1), v, who)
+                if not args.dual_local:
+                    if stream == 1:
+                        if not torch.equal(v, sd_m[k]):
+                            raise SystemExit(f'--dual_local 0 needs identical '
+                                             f'local modules, {k} differs')
+                        continue
+                    put(k, v, who)
+                else:
+                    put(k if stream == 0 else k.replace('.', '_c.', 1), v, who)
                 n_local += 1
                 continue
             for t, tv in stream_targets(k, v, E, stream, bool(args.stream_ln)):
@@ -212,7 +225,8 @@ def main():
     torch.save({'state_dict': net.state_dict(),
                 'experts': {'melody': mel_path, 'chord': chord_path,
                             'router_prior': args.router_prior,
-                            'stream_ln': args.stream_ln}},
+                            'stream_ln': args.stream_ln,
+                            'dual_local': args.dual_local}},
                args.output)
     print(f'[save] {args.output}')
 

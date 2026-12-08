@@ -34,6 +34,15 @@ build() {
         --melody_expert "$BB" --chord_expert "$BB" --output ckpt/init/bb_a3.ckpt \
         --model_size large --global_num_layers 12 --moe_num_experts 4 --moe_topk 2 \
         --gate_init_bias -10.0 --query_loss_weight 2.0 --diffusion_K 4 --router_prior 0 --stream_ln 0
+    # bbx_<d><l><p>: the backbone with DUAL_LOCAL=d, STREAM_LN=l, router
+    # prior 4*p (BBX="001 010 100"), for colab_grid.sh variants bbx_*
+    for c in ${BBX-}; do
+        [[ -f ckpt/init/bbx_$c.ckpt ]] || python init_pretrained_into_duet_experts.py \
+            --melody_expert "$BB" --chord_expert "$BB" --output ckpt/init/bbx_$c.ckpt \
+            --model_size large --global_num_layers 12 --moe_num_experts 4 --moe_topk 2 \
+            --gate_init_bias -10.0 --query_loss_weight 2.0 --diffusion_K 4 \
+            --dual_local ${c:0:1} --stream_ln ${c:1:1} --router_prior $([[ ${c:2:1} == 1 ]] && echo 4.0 || echo 0)
+    done
     # hybrid_all = the expert init itself; hybrid_soup<a> = per-stream weight
     # soup backbone + 0.<a> * (expert - backbone) on every part
     [[ -f ckpt/init/hybrid_all.ckpt ]] || ln -s duet_experts_init.ckpt ckpt/init/hybrid_all.ckpt
