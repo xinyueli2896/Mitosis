@@ -32,7 +32,12 @@ run_one() {
     # "hyb_<parts>": duet_experts_a3p (all local trained) from the hybrid
     # init ckpt/init/hybrid_<parts>.ckpt (make_hybrid_init.py)
     local frz=$fl; unset INIT_CKPT
-    if [[ "$fl" == hyb_* ]]; then
+    unset SC_AR_FRAC
+    if [[ "$fl" == hyb_*_ar* ]]; then
+        # hyb_<parts>_ar<f>: hybrid init + SC_AR_FRAC=0.<f> drafts from the AR head
+        local base=${fl%_ar*}; export SC_AR_FRAC="0.${fl##*_ar}"
+        export INIT_CKPT="ckpt/init/hybrid_${base#hyb_}.ckpt"; frz=0
+    elif [[ "$fl" == hyb_* ]]; then
         export INIT_CKPT="ckpt/init/hybrid_${fl#hyb_}.ckpt"; frz=0
     elif [[ ! "$fl" =~ ^[0-9]+$ ]]; then
         sys=$fl; export SELF_COND_PROB=1.0

@@ -33,6 +33,9 @@ def main():
     ap.add_argument('--donor', required=True)
     ap.add_argument('--parts', required=True, help='comma list of attn,ffn,local or none')
     ap.add_argument('--output', required=True)
+    ap.add_argument('--alpha', type=float, default=1.0,
+                    help='take base + alpha * (donor - base) for the chosen parts '
+                         '(1 = donor, 0.5 = per-stream weight soup)')
     a = ap.parse_args()
     base = torch.load(a.base, map_location='cpu', weights_only=False)
     donor = torch.load(a.donor, map_location='cpu', weights_only=False)
@@ -51,8 +54,9 @@ def main():
     out = dict(sb)
     for g in parts:
         for k in covered[g]:
-            out[k] = sd[k].clone()
-    torch.save({'state_dict': out, 'hybrid': {'base': a.base, 'donor': a.donor, 'parts': parts}},
+            out[k] = (sb[k] + a.alpha * (sd[k] - sb[k])).to(sb[k].dtype) \
+                if sb[k].is_floating_point() else sd[k].clone()
+    torch.save({'state_dict': out, 'hybrid': {'base': a.base, 'donor': a.donor, 'parts': parts, 'alpha': a.alpha}},
                a.output)
     print(f'[save] {a.output}')
 

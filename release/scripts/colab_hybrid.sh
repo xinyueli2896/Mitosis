@@ -27,6 +27,14 @@ build() {
         [[ -f ckpt/init/hybrid_$p.ckpt ]] || python make_hybrid_init.py --base ckpt/init/duet_backbone2_init.ckpt \
             --donor ckpt/init/duet_experts_init.ckpt --parts "$p" --output ckpt/init/hybrid_$p.ckpt
     done
+    # hybrid_all = the expert init itself; hybrid_soup<a> = per-stream weight
+    # soup backbone + 0.<a> * (expert - backbone) on every part
+    [[ -f ckpt/init/hybrid_all.ckpt ]] || ln -s duet_experts_init.ckpt ckpt/init/hybrid_all.ckpt
+    for a in ${SOUPS:-5}; do
+        [[ -f ckpt/init/hybrid_soup$a.ckpt ]] || python make_hybrid_init.py --base ckpt/init/duet_backbone2_init.ckpt \
+            --donor ckpt/init/duet_experts_init.ckpt --parts attn,ffn,local --alpha "0.$a" \
+            --output ckpt/init/hybrid_soup$a.ckpt
+    done
     ls -la ckpt/init
 }
 

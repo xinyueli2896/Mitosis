@@ -108,6 +108,9 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
             # as the submitted Duet run: SELF_COND_PROB=1.0, i.e. every
             # unmasked slot holds the query-head argmax.
             DRAFT=(--self_cond_prob "${SELF_COND_PROB:-1.0}")
+            # SC_AR_FRAC=f: that share of the drafts is sampled from the AR
+            # head (what the ctc decode commits) instead of the query argmax
+            [[ -n "${SC_AR_FRAC:-}" ]] && DRAFT+=(--sc_ar_frac "$SC_AR_FRAC")
             MB=1
             TWO=(--dual_local 1 --stream_ln 1)
             [[ "$SYSTEM" == duet_experts_frozen ]] && TWO+=(--freeze_local 1)
