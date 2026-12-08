@@ -54,6 +54,7 @@ run_one() {
         # (make_shared_local_init.py), a3p with DUAL_LOCAL=0, stream LN,
         # router prior 4, all local trained
         export INIT_CKPT="ckpt/init/$fl.ckpt" DUAL_LOCAL=0; frz=0
+        [[ "$fl" == *_np ]] && export ROUTER_PRIOR=0
     elif [[ "$fl" == hyb_* ]]; then
         export INIT_CKPT="ckpt/init/hybrid_${fl#hyb_}.ckpt"; frz=0
     elif [[ ! "$fl" =~ ^[0-9]+$ ]]; then

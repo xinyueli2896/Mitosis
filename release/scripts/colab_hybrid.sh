@@ -49,6 +49,11 @@ build() {
         [[ -f ckpt/init/sl_$m.ckpt ]] || python make_shared_local_init.py --src ckpt/init/duet_experts_init.ckpt \
             --backbone "$BB" --local "$m" --output ckpt/init/sl_$m.ckpt
     done
+    # sl_<mode>_np: the same without the router prior (SLNP="backbone")
+    for m in ${SLNP-}; do
+        [[ -f ckpt/init/sl_${m}_np.ckpt ]] || python make_shared_local_init.py --src ckpt/init/duet_experts_init.ckpt \
+            --backbone "$BB" --local "$m" --no_prior --output ckpt/init/sl_${m}_np.ckpt
+    done
     # hybrid_all = the expert init itself; hybrid_soup<a> = per-stream weight
     # soup backbone + 0.<a> * (expert - backbone) on every part
     [[ -f ckpt/init/hybrid_all.ckpt ]] || ln -s duet_experts_init.ckpt ckpt/init/hybrid_all.ckpt

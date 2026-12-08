@@ -27,6 +27,9 @@ def main():
     ap.add_argument('--src', required=True)
     ap.add_argument('--backbone')
     ap.add_argument('--local', choices=['backbone', 'melody', 'chord', 'mean'], required=True)
+    ap.add_argument('--no_prior', action='store_true',
+                    help='drop the learnable router prior (ffn.modality_bias); '
+                         'train with ROUTER_PRIOR=0 (MB=0)')
     ap.add_argument('--output', required=True)
     a = ap.parse_args()
     src = torch.load(a.src, map_location='cpu', weights_only=False)
@@ -64,6 +67,11 @@ def main():
             continue
         out[k] = v
     out['dual_local_flag'] = torch.tensor(0)
+    if a.no_prior:
+        drop = [k for k in out if k.endswith('ffn.modality_bias')]
+        for k in drop:
+            del out[k]
+        print(f'[shared_local] dropped {len(drop)} router priors')
     print(f'[shared_local] {n} local tensors from {a.local}; '
           f'{sum(1 for k in sd if k.split(".", 1)[0].endswith("_c") and k.split(".", 1)[0][:-2] in NAMES)} chord copies dropped')
     torch.save({'state_dict': out, 'shared_local': {'src': a.src, 'local': a.local}}, a.output)
