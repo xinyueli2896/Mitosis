@@ -42,7 +42,10 @@ export FREEZE_LOCAL="${FREEZE_LOCAL:-0}" STREAM_LN=1 ROUTER_PRIOR=4.0
 # SYSTEM=duet_experts_v2: the same recipe + cross-pair low-rank Q/K/V, 2 shared
 # backbone experts and staged alignment (train.sh knobs CROSS_LORA_RANK,
 # SHARED_EXPERTS, SHARED_PRIOR, BRIDGE_WARMUP, BACKBONE_LR_MULT); same data.
-[[ "$SYSTEM" == duet_experts_v2 ]] && RUN_TAG="${RUN_TAG:-vast_v2}"
+if [[ "$SYSTEM" == duet_experts_v2 ]]; then
+    # val_gen every 500 steps on 16 windows (melody + coordination metrics)
+    RUN_TAG="${RUN_TAG:-vast_v2}"; export VAL_GEN_EVERY="${VAL_GEN_EVERY:-500}" VAL_GEN_N="${VAL_GEN_N:-16}"
+fi
 export RUN_TAG="${RUN_TAG:-vast_sc5}" HF_REPO="${HF_REPO:-c0smic1atte/duet-experts-a3}"
 LOG="$REL/logs/vast_train.log"; PROC='cp_transformer_m2c_duet_block_diffusion\.py'
 fi
@@ -79,6 +82,8 @@ data() {
     # (xattn_only builds its own init from the backbone in train.sh)
     local init="$D/ckpt/init/duet_experts_a3p_prior4.0_ln1_init.ckpt"
     [[ -f "$init" ]] || cp "$D/ckpt/init/duet_experts_init.ckpt" "$init"
+    # previous expert Duet (vast_sc5) val_gen MIDIs: the baseline for `coord`
+    [[ -d "$D/temp/val_gen/$V1" ]] || HF_REPO=c0smic1atte/duet-experts-a3 bash scripts/download.sh "temp/val_gen/$V1/*" || true
     ls -la "$D/data" "$D/ckpt/init"
 }
 
@@ -96,7 +101,7 @@ status() {
     nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total --format=csv,noheader || true
     pgrep -f "$PROC" >/dev/null && echo "[status] training is running" || echo "[status] training is NOT running"
     tail -c 4000 "$LOG" 2>/dev/null | tr '\r' '\n' | grep -v '^\s*$' | tail -n 4 || true
-    grep -a 'val_gen. step' "$LOG" | cut -c1-220 || true
+    grep -a 'val_gen. step' "$LOG" | cut -c1-500 || true
     local r; r="$(rundir)"; [[ -n "$r" ]] && ls -la "$r" | tail -n +2
 }
 
@@ -112,6 +117,18 @@ upload() {
     mkdir -p temp/vast_logs && cp "$REL"/logs/vast_*.log "$REL"/logs/vast_profile.txt temp/vast_logs/ 2>/dev/null || true
     bash "$REL/scripts/hf_upload.sh" temp/vast_logs
     echo "[upload] done -> https://huggingface.co/$HF_REPO"
+}
+
+V1=m2c_duet_block_diffusion_v1.2_large_gnl12_duet_experts_a3p_melchord_vast_sc5_batch_32_schedule
+# melody-chord coordination per val_gen step: this run (all windows, then the
+# first 4) next to the previous expert Duet (vast_sc5, 4 windows, same windows)
+coord() {
+    local r; r="$(rundir)"; [[ -n "$r" ]] || { echo "no run dir yet"; exit 1; }
+    local v="$D/temp/val_gen/$(basename "$r")"
+    echo "== this run ($(basename "$r")), all windows"; python scripts/val_gen_coord.py "$v"
+    echo "== this run, first 4 windows"; python scripts/val_gen_coord.py "$v" --first 4
+    [[ -d "$D/temp/val_gen/$V1" ]] && { echo "== previous expert Duet (vast_sc5), 4 windows"; python scripts/val_gen_coord.py "$D/temp/val_gen/$V1"; }
+    grep -a 'val_loss' "$LOG" | grep -aoE 'val_loss[^ ,]*[ =:]+[0-9.]+' | tail -n 5 || true
 }
 
 # E1 decode of the finished run: held-out prompts from HF, one shard per GPU, the
@@ -143,9 +160,9 @@ profile() {
     tar czf "/workspace/E1_$(basename "$o").tgz" -C "$D/temp/E1" "$(basename "$o")"
     echo "[profile] samples packed in /workspace/E1_$(basename "$o").tgz"
 }
-case "${1:?usage: vast_train.sh setup|data|train|status|upload|infer|istatus|profile|all}" in
+case "${1:?usage: vast_train.sh setup|data|train|status|upload|infer|istatus|profile|coord|all}" in
     setup) setup ;; data) data ;; train) train ;; status) status ;; upload) upload ;;
-    infer) infer ;; istatus) istatus ;; profile) profile ;;
+    infer) infer ;; istatus) istatus ;; profile) profile ;; coord) coord ;;
     all) setup; data; train ;;
     *) echo "unknown stage $1"; exit 2 ;;
 esac

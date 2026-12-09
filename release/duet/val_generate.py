@@ -15,6 +15,9 @@ the MIDIs and logs melody metrics against the same windows' ground truth:
   val_gen/mel_uniq      distinct melody pitches per bar with notes
                         (val_gen/mel_uniq_gt)
   val_gen/chord_density chord onsets / ground truth
+  val_gen/{pcs,chord_tone_cov,ctnctr,mctd,coupling}
+                        melody-chord coordination of the continuation
+                        (eval_metrics H2, as E1 Fig. 2 e-h), with *_gt
 
 Rank 0 only; the model is put back in train mode afterwards. Metrics go to
 the trainer's logger and to <out_dir>/metrics.jsonl; MIDIs to
@@ -56,6 +59,23 @@ def melody_stats(frames, tok):
             uniq.append(len(ps))
     return dict(n=n, silent=(sum(c == 0 for c in bars) / len(bars)) if bars else 0.0,
                 rep=rep, uniq=(sum(uniq) / len(uniq)) if uniq else 0.0)
+
+
+_COORD = ('pcs', 'chord_tone_cov', 'ctnctr', 'mctd', 'coupling')
+
+
+def _coordination(gen_path, gt_path, lo, hi):
+    """eval_metrics.h2_metrics on frames [lo, hi) of one generated window
+    against its ground truth; {} if scoring fails (never breaks training)."""
+    try:
+        from eval_metrics import load_streams, h2_metrics
+        ga, gb = load_streams([gen_path], 'melchord', {0}, {0, 48}, hi)
+        ra, rb = load_streams([gt_path], 'melchord', {0}, {0, 48}, hi)
+        return h2_metrics(ga.slice(lo, hi), gb.slice(lo, hi),
+                          ra.slice(lo, hi), rb.slice(lo, hi), 'melchord')
+    except Exception as e:
+        print(f'[val_gen] coordination metrics failed: {e!r}', flush=True)
+        return {}
 
 
 class ValGenerate:
@@ -128,7 +148,7 @@ class ValGenerate:
         gch = torch.stack([f.to('cpu') for f in chord_f], 1)
         d = os.path.join(self.out_dir, f'step{step:06d}')
         os.makedirs(d, exist_ok=True)
-        rows = []
+        rows, coord = [], []
         P = self.prompt
         for i in range(gm.shape[0]):
             decode_m2c_frames([f[None] for f in gm[i]], [f[None] for f in gch[i]],
@@ -138,6 +158,7 @@ class ValGenerate:
             if not os.path.exists(gt_path):
                 decode_m2c_frames([f[None] for f in m[i, :T].cpu()], [f[None] for f in c[i, :T].cpu()],
                                   save_path=gt_path, tokenizer=tok, with_velocity=net.with_velocity)
+            coord.append(_coordination(os.path.join(d, f'{i}.mid'), gt_path, P, T))
             sg = melody_stats(gm[i, P:T], tok); st = melody_stats(m[i, P:T].cpu(), tok)
             cg = melody_stats(gch[i, P:T], tok); ct = melody_stats(c[i, P:T].cpu(), tok)
             rows.append((sg, st, cg, ct))
@@ -152,6 +173,14 @@ class ValGenerate:
             'val_gen/mel_uniq_gt': mean([st['uniq'] for _, st, _, _ in rows]),
             'val_gen/chord_density': mean([cg['n'] / max(ct['n'], 1) for _, _, cg, ct in rows]),
         }
+        # melody-chord coordination of the continuation (eval_metrics H2, the
+        # E1 Fig. 2 e-h metrics): generated value, and *_gt for ground truth
+        for k in _COORD:
+            g = [c[k] for c in coord if c and c.get(k) == c.get(k)]
+            r = [c[k + '_ref'] for c in coord if c and c.get(k + '_ref') == c.get(k + '_ref')]
+            if g:
+                met[f'val_gen/{k}'] = mean(g)
+                met[f'val_gen/{k}_gt'] = mean(r)
         with open(os.path.join(self.out_dir, 'metrics.jsonl'), 'a') as f:
             f.write(json.dumps({'step': step, **met}) + '\n')
         print('[val_gen] step %d ' % step + ' '.join(f'{k[8:]} {v:.3f}' for k, v in met.items()),
