@@ -18,7 +18,7 @@
 # Knobs: SYSTEM (duet_experts_a3p), DRIVE (MyDrive/duet_experts_a3p),
 #   MIRROR_MIN, BATCH_SIZE (16), ACCUM_GRAD (2), MAX_LR (1.4e-4), LR_TOTAL_STEPS (12000),
 #   SELF_COND_PROB (0.5), VAL_GEN_EVERY (1000), FREEZE_LOCAL (0),
-#   FREEZE_LOCAL (2), STREAM_LN (1), ROUTER_PRIOR (4.0), RUN_TAG (colab),
+#   STREAM_LN (1), ROUTER_PRIOR (4.0), RUN_TAG (colab_sc5),
 #   HF_REPO (c0smic1atte/duet-experts-a3).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
