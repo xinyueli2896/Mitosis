@@ -214,6 +214,7 @@ SYSTEM_COLOR = {
     'A3stale':   '#f5b72a',        # between Duet and dense
     'D1':        '#f7c452',        # lighter gold
     'A1':        '#fbdc95',        # lighter still
+    'C1':        '#b8964a',        # muted ochre: w/o drafts AND MoE (rebuttal)
     'S-scratch': PALETTE['slate'],
     'S1':        '#93b9ea',        # lighter slate
     'WSfv4':     PALETTE['maroon'],
