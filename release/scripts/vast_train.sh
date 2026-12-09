@@ -81,8 +81,38 @@ upload() {
     [[ -d temp/val_gen ]] && bash "$REL/scripts/hf_upload.sh" "temp/val_gen/$(basename "$r")" || true
 }
 
-case "${1:?usage: vast_train.sh setup|data|train|status|upload|all}" in
+# E1 decode of the finished run: held-out prompts from HF, one shard per GPU, the
+# system's default schedule (ctc_alt); samples in duet/temp/E1/<id>, log logs/vast_infer_*.log.
+infer() {
+    local r; r="$(rundir)"; [[ -n "$r" ]] || { echo "no run dir yet"; exit 1; }
+    pgrep -f "$PROC" >/dev/null && { echo "training still running; infer after it finishes"; exit 1; }
+    [[ -d "$D/input/heldout_v5/melody" ]] || HF_REPO=c0smic1atte/duet-experts-a3 bash scripts/download.sh 'input/heldout_v5/*'
+    bash scripts/stage_prompts.sh
+    local n="${NGPU:-$(ngpu)}" i
+    for ((i = 0; i < n; i++)); do
+        CUDA_VISIBLE_DEVICES=$i SHARD=$((i + 1))/$n CKPT="$r/" setsid nohup bash scripts/generate.sh "$SYSTEM" \
+            > "$REL/logs/vast_infer_$i.log" 2>&1 < /dev/null &
+    done
+    echo "[infer] $n shards started; bash scripts/vast_train.sh istatus"
+}
+istatus() {
+    nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv,noheader || true
+    pgrep -f "scripts/generate.sh" >/dev/null && echo "[istatus] generating" || echo "[istatus] NOT generating"
+    local o; for o in "$D"/temp/E1/*/; do [[ "$o" == */prompts/ ]] && continue
+        echo "[istatus] $(basename "$o"): $(find "$o" -name 'sample_*.mid' | wc -l) samples, $(ls "$o" | wc -l) songs"; done
+    grep -a -h -E "Error|error:" "$REL"/logs/vast_infer_*.log 2>/dev/null | tail -n 3 || true
+}
+# melody dropout profile of the decoded samples, and a tarball to download from Jupyter
+profile() {
+    local o; o="$(ls -d "$D"/temp/E1/*/ | grep -v /prompts/ | head -1)"
+    python scripts/melody_profile.py "$o" "$D/temp/E1/prompts" | tee "$REL/logs/vast_profile.txt" | tail -n 25
+    cp "$REL/logs/vast_profile.txt" "$o"
+    tar czf "/workspace/E1_$(basename "$o").tgz" -C "$D/temp/E1" "$(basename "$o")"
+    echo "[profile] samples packed in /workspace/E1_$(basename "$o").tgz"
+}
+case "${1:?usage: vast_train.sh setup|data|train|status|upload|infer|istatus|profile|all}" in
     setup) setup ;; data) data ;; train) train ;; status) status ;; upload) upload ;;
+    infer) infer ;; istatus) istatus ;; profile) profile ;;
     all) setup; data; train ;;
     *) echo "unknown stage $1"; exit 2 ;;
 esac
