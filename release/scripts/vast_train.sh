@@ -79,6 +79,11 @@ upload() {
     SLIM=1 bash "$REL/scripts/hf_upload.sh" "${r#$D/}/"            # best by val loss
     [[ -f "$r/last.ckpt" ]] && SLIM=1 bash "$REL/scripts/hf_upload.sh" "${r#$D/}/last.ckpt"
     [[ -d temp/val_gen ]] && bash "$REL/scripts/hf_upload.sh" "temp/val_gen/$(basename "$r")" || true
+    # E1 samples (+ melody profile) and the run logs
+    local o; for o in temp/E1/*/; do [[ "$o" == */prompts/ ]] || bash "$REL/scripts/hf_upload.sh" "${o%/}"; done
+    mkdir -p temp/vast_logs && cp "$REL"/logs/vast_*.log "$REL"/logs/vast_profile.txt temp/vast_logs/ 2>/dev/null || true
+    bash "$REL/scripts/hf_upload.sh" temp/vast_logs
+    echo "[upload] done -> https://huggingface.co/$HF_REPO"
 }
 
 # E1 decode of the finished run: held-out prompts from HF, one shard per GPU, the
