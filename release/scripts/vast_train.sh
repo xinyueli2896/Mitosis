@@ -44,7 +44,7 @@ export FREEZE_LOCAL="${FREEZE_LOCAL:-0}" STREAM_LN=1 ROUTER_PRIOR=4.0
 # SHARED_EXPERTS, SHARED_PRIOR, BRIDGE_WARMUP, BACKBONE_LR_MULT); same data.
 if [[ "$SYSTEM" == duet_experts_v2 ]]; then
     # val_gen every 500 steps on 16 windows (melody + coordination metrics)
-    RUN_TAG="${RUN_TAG:-vast_v2}"; export VAL_GEN_EVERY="${VAL_GEN_EVERY:-500}" VAL_GEN_N="${VAL_GEN_N:-16}"
+    RUN_TAG="${RUN_TAG:-vast_v2}"; VAL_GEN_EVERY="${VAL_GEN_EVERY_V2:-500}"; export VAL_GEN_EVERY VAL_GEN_N="${VAL_GEN_N:-16}"
 fi
 export RUN_TAG="${RUN_TAG:-vast_sc5}" HF_REPO="${HF_REPO:-c0smic1atte/duet-experts-a3}"
 LOG="$REL/logs/vast_train.log"; PROC='cp_transformer_m2c_duet_block_diffusion\.py'
@@ -114,7 +114,7 @@ upload() {
     [[ -d temp/val_gen ]] && bash "$REL/scripts/hf_upload.sh" "temp/val_gen/$(basename "$r")" || true
     # E1 samples (+ melody profile) and the run logs
     local o; for o in temp/E1/*/; do [[ "$o" == */prompts/ ]] || bash "$REL/scripts/hf_upload.sh" "${o%/}"; done
-    mkdir -p temp/vast_logs && cp "$REL"/logs/vast_*.log "$REL"/logs/vast_profile.txt temp/vast_logs/ 2>/dev/null || true
+    mkdir -p temp/vast_logs && cp "$REL"/logs/vast_*.log "$REL"/logs/vast_profile*.txt temp/vast_logs/ 2>/dev/null || true
     bash "$REL/scripts/hf_upload.sh" temp/vast_logs
     echo "[upload] done -> https://huggingface.co/$HF_REPO"
 }
@@ -138,10 +138,16 @@ infer() {
     pgrep -f "$PROC" >/dev/null && { echo "training still running; infer after it finishes"; exit 1; }
     [[ -d "$D/input/heldout_v5/melody" ]] || HF_REPO=c0smic1atte/duet-experts-a3 bash scripts/download.sh 'input/heldout_v5/*'
     bash scripts/stage_prompts.sh
-    local n="${NGPU:-$(ngpu)}" i
+    # INFER_CKPT=last (or a .ckpt file name in the run dir) decodes that checkpoint
+    # into temp/E1/<id>_<INFER_CKPT stem> instead of the best-val one
+    local n="${NGPU:-$(ngpu)}" i ck="$r/" sfx=""
+    if [[ -n "${INFER_CKPT:-}" ]]; then
+        ck="$r/${INFER_CKPT%.ckpt}.ckpt"; [[ -f "$ck" ]] || { echo "no $ck"; exit 1; }
+        sfx="_$(basename "${INFER_CKPT%.ckpt}" | sed 's/.*\.\(step[0-9]*\).*/\1/')"
+    fi
     for ((i = 0; i < n; i++)); do
-        CUDA_VISIBLE_DEVICES=$i SHARD=$i/$n CKPT="$r/" setsid nohup bash scripts/generate.sh "$SYSTEM" \
-            > "$REL/logs/vast_infer_$i.log" 2>&1 < /dev/null &
+        CUDA_VISIBLE_DEVICES=$i SHARD=$i/$n CKPT="$ck" ID_SUFFIX="$sfx" setsid nohup bash scripts/generate.sh "$SYSTEM" \
+            > "$REL/logs/vast_infer${sfx}_$i.log" 2>&1 < /dev/null &
     done
     echo "[infer] $n shards started; bash scripts/vast_train.sh istatus"
 }
@@ -154,11 +160,11 @@ istatus() {
 }
 # melody dropout profile of the decoded samples, and a tarball to download from Jupyter
 profile() {
-    local o; o="$(ls -d "$D"/temp/E1/*/ | grep -v /prompts/ | head -1)"
-    python scripts/melody_profile.py "$o" "$D/temp/E1/prompts" | tee "$REL/logs/vast_profile.txt" | tail -n 25
-    cp "$REL/logs/vast_profile.txt" "$o"
-    tar czf "/workspace/E1_$(basename "$o").tgz" -C "$D/temp/E1" "$(basename "$o")"
-    echo "[profile] samples packed in /workspace/E1_$(basename "$o").tgz"
+    local o b; for o in $(ls -d "$D"/temp/E1/*/ | grep -v /prompts/); do b="$(basename "$o")"
+        python scripts/melody_profile.py "$o" "$D/temp/E1/prompts" | tee "$REL/logs/vast_profile_$b.txt" | tail -n 25
+        cp "$REL/logs/vast_profile_$b.txt" "$o/vast_profile.txt"
+        tar czf "/workspace/E1_$b.tgz" -C "$D/temp/E1" "$b"
+        echo "[profile] samples packed in /workspace/E1_$b.tgz"; done
 }
 case "${1:?usage: vast_train.sh setup|data|train|status|upload|infer|istatus|profile|coord|all}" in
     setup) setup ;; data) data ;; train) train ;; status) status ;; upload) upload ;;

@@ -151,6 +151,8 @@ fi
 # SCHED_OVERRIDE=ctc_c (or ctc_m, refine, ...): decode with that A3_SCHEDULE
 # instead of the system's default; outputs go to <id>_<schedule>.
 [[ -n "${SCHED_OVERRIDE:-}" ]] && ID="${ID}_${SCHED_OVERRIDE}"
+# ID_SUFFIX=_last: a second decode of the same system (e.g. another checkpoint)
+ID="${ID}${ID_SUFFIX:-}"
 OUT="$OUT_ROOT/$ID"
 
 # The generators read whole folders, so a shard is a folder of links to
@@ -162,7 +164,7 @@ OUT="$OUT_ROOT/$ID"
 PDIR="$PROMPTS"
 if [[ -n "${SHARD:-}" || -n "${SONG_LIMIT:-}" || -n "${SONG_IDS:-}" ]]; then
     _tag="${SHARD:-all}"; _tag="${_tag/\//of}${SONG_LIMIT:+_first$SONG_LIMIT}${SONG_IDS:+_ids$(tr -d ' ' <<< "$SONG_IDS")}"
-    PDIR="$PROMPTS/shards/${SYSTEM}_${_tag}"
+    PDIR="$PROMPTS/shards/${SYSTEM}${ID_SUFFIX:-}_${_tag}"
     mkdir -p "$PDIR"
     for sub in mel $MEL_SUB $CHORD_SUB merged_tagged; do
         mkdir -p "$PDIR/$sub"
