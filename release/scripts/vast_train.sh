@@ -16,13 +16,13 @@
 #   bash scripts/vast_train.sh status    # GPUs, last log lines, val_gen metrics, checkpoints
 #   HF_TOKEN=hf_... bash scripts/vast_train.sh upload   # best + last ckpt (slim) -> HF_REPO
 #   bash scripts/vast_train.sh all       # setup + data + train
-# Knobs: NGPU (all visible), BATCH_SIZE (8 per GPU), MAX_LR, LR_TOTAL_STEPS,
+# Knobs: NGPU (all visible), BATCH_SIZE (per GPU; default 32/NGPU), MAX_LR, LR_TOTAL_STEPS,
 #   SELF_COND_PROB, RUN_TAG (vast_sc5), HF_REPO (c0smic1atte/duet-experts-a3).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 REL="$PWD"; D="$REL/duet"
 SYSTEM=duet_experts_a3p
-export BATCH_SIZE="${BATCH_SIZE:-8}" MAX_LR="${MAX_LR:-1.4e-4}" LR_TOTAL_STEPS="${LR_TOTAL_STEPS:-12000}"
+export MAX_LR="${MAX_LR:-1.4e-4}" LR_TOTAL_STEPS="${LR_TOTAL_STEPS:-12000}"
 export SELF_COND_PROB="${SELF_COND_PROB:-0.5}" VAL_GEN_EVERY="${VAL_GEN_EVERY:-1000}"
 export FREEZE_LOCAL="${FREEZE_LOCAL:-0}" STREAM_LN=1 ROUTER_PRIOR=4.0
 export RUN_TAG="${RUN_TAG:-vast_sc5}" HF_REPO="${HF_REPO:-c0smic1atte/duet-experts-a3}"
@@ -57,6 +57,7 @@ data() {
 train() {
     if pgrep -f "$PROC" >/dev/null; then echo "[train] already running"; return; fi
     local n="${NGPU:-$(ngpu)}"
+    export BATCH_SIZE="${BATCH_SIZE:-$((32 / n))}"   # keep the global batch at 32 (8 GPUs -> 4 each)
     export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-$(seq -s, 0 $((n - 1)))}"
     echo "[train] $(date -u) $SYSTEM on $n GPU(s) x batch $BATCH_SIZE, SELF_COND_PROB $SELF_COND_PROB, $LR_TOTAL_STEPS steps" | tee -a "$LOG"
     setsid nohup bash scripts/train.sh "$SYSTEM" >> "$LOG" 2>&1 < /dev/null &
