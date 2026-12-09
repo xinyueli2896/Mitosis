@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Train the Dec 9 expert-Duet recipe on a rented multi-GPU box (vast.ai or
+# similar; no SLURM there, so this stands in for slurm/run.sbatch).
+#
+# Recipe: duet_experts_a3p (router prior 4, per-stream LNs, per-stream local
+# modules) from the melody/chord expert init, SELF_COND_PROB 0.5 (1.0 made
+# the melody collapse under ctc_alt), all local modules trained, global
+# batch 32 = 4 GPUs x 8, MAX_LR 1.4e-4, 12k steps (A3exp24 peaked at 11.5k),
+# free-running ctc_alt health sample every 1000 steps.
+#
+# On the instance (PyTorch image, 4x A100 80GB, >= 150 GB disk):
+#   git clone -b claude/duet-cogen https://github.com/xinyueli2896/Mitosis.git && cd Mitosis/release
+#   bash scripts/vast_train.sh setup     # pip deps + the patched transformers
+#   bash scripts/vast_train.sh data      # backbone, POP909 cp4 tensors, expert init (public HF repos)
+#   bash scripts/vast_train.sh train     # background (survives ssh logout); log logs/vast_train.log
+#   bash scripts/vast_train.sh status    # GPUs, last log lines, val_gen metrics, checkpoints
+#   HF_TOKEN=hf_... bash scripts/vast_train.sh upload   # best + last ckpt (slim) -> HF_REPO
+#   bash scripts/vast_train.sh all       # setup + data + train
+# Knobs: NGPU (all visible), BATCH_SIZE (8 per GPU), MAX_LR, LR_TOTAL_STEPS,
+#   SELF_COND_PROB, RUN_TAG (vast_sc5), HF_REPO (c0smic1atte/duet-experts-a3).
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+REL="$PWD"; D="$REL/duet"
+SYSTEM=duet_experts_a3p
+export BATCH_SIZE="${BATCH_SIZE:-8}" MAX_LR="${MAX_LR:-1.4e-4}" LR_TOTAL_STEPS="${LR_TOTAL_STEPS:-12000}"
+export SELF_COND_PROB="${SELF_COND_PROB:-0.5}" VAL_GEN_EVERY="${VAL_GEN_EVERY:-1000}"
+export FREEZE_LOCAL="${FREEZE_LOCAL:-0}" STREAM_LN=1 ROUTER_PRIOR=4.0
+export RUN_TAG="${RUN_TAG:-vast_sc5}" HF_REPO="${HF_REPO:-c0smic1atte/duet-experts-a3}"
+LOG="$REL/logs/vast_train.log"; PROC='cp_transformer_m2c_duet_block_diffusion\.py'
+mkdir -p "$REL/logs"
+ngpu() { python -c "import torch; print(torch.cuda.device_count())"; }
+rundir() { ls -d "$D"/ckpt/*"${SYSTEM}"*"${RUN_TAG}"_batch_* 2>/dev/null | head -1; }
+
+setup() {
+    python -m pip -q install lightning pytorch_lightning pretty_midi mido joblib huggingface_hub tensorboard "setuptools<81"
+    bash scripts/setup_transformers.sh
+}
+
+data() {
+    local bb=cp_transformer_v0.42_size1_batch_48_schedule.epoch.00.fin.ckpt
+    [[ -f "$D/ckpt/$bb" ]] || python -c "from huggingface_hub import hf_hub_download as h; h('c0smic1atte/duet-melchord-dense', '$bb', local_dir='$D/ckpt')"
+    [[ -f "$D/data/pop909_melody_cp4_v2.pt" && -f "$D/ckpt/init/duet_experts_init.ckpt" ]] || \
+        HF_REPO=c0smic1atte/duet-experts-a3 bash scripts/download.sh 'data/*' 'ckpt/init/duet_experts_init.ckpt'
+    # the HF expert init was built with router prior 4 + per-stream LNs = a3p's file
+    local init="$D/ckpt/init/duet_experts_a3p_prior4.0_ln1_init.ckpt"
+    [[ -f "$init" ]] || cp "$D/ckpt/init/duet_experts_init.ckpt" "$init"
+    ls -la "$D/data" "$D/ckpt/init"
+}
+
+train() {
+    if pgrep -f "$PROC" >/dev/null; then echo "[train] already running"; return; fi
+    local n="${NGPU:-$(ngpu)}"
+    export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-$(seq -s, 0 $((n - 1)))}"
+    echo "[train] $(date -u) $SYSTEM on $n GPU(s) x batch $BATCH_SIZE, SELF_COND_PROB $SELF_COND_PROB, $LR_TOTAL_STEPS steps" | tee -a "$LOG"
+    setsid nohup bash scripts/train.sh "$SYSTEM" >> "$LOG" 2>&1 < /dev/null &
+    echo "[train] started (pid $!); bash scripts/vast_train.sh status"
+}
+
+status() {
+    nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total --format=csv,noheader || true
+    pgrep -f "$PROC" >/dev/null && echo "[status] training is running" || echo "[status] training is NOT running"
+    tail -c 4000 "$LOG" 2>/dev/null | tr '\r' '\n' | grep -v '^\s*$' | tail -n 4 || true
+    grep -a 'val_gen. step' "$LOG" | cut -c1-220 || true
+    local r; r="$(rundir)"; [[ -n "$r" ]] && ls -la "$r" | tail -n +2
+}
+
+upload() {
+    : "${HF_TOKEN:?export HF_TOKEN=<your write token> first}"
+    local r; r="$(rundir)"; [[ -n "$r" ]] || { echo "no run dir yet"; exit 1; }
+    cd "$D"
+    SLIM=1 bash "$REL/scripts/hf_upload.sh" "${r#$D/}/"            # best by val loss
+    [[ -f "$r/last.ckpt" ]] && SLIM=1 bash "$REL/scripts/hf_upload.sh" "${r#$D/}/last.ckpt"
+    [[ -d temp/val_gen ]] && bash "$REL/scripts/hf_upload.sh" "temp/val_gen/$(basename "$r")" || true
+}
+
+case "${1:?usage: vast_train.sh setup|data|train|status|upload|all}" in
+    setup) setup ;; data) data ;; train) train ;; status) status ;; upload) upload ;;
+    all) setup; data; train ;;
+    *) echo "unknown stage $1"; exit 2 ;;
+esac
