@@ -46,6 +46,8 @@ nottingham)
     ;;
 *) echo "unknown DATASET '$DATASET' (pop909 nottingham)" >&2; exit 1 ;;
 esac
+# RESULTS_TAG_OVERRIDE=E1_sc5: write results/figures under another name (keeps the paper's E1_* files)
+RESULTS_TAG="${RESULTS_TAG_OVERRIDE:-$RESULTS_TAG}"
 
 # ---- the paper's evaluation protocol -----------------------------------
 # Every system continues the same prompts: the first PROMPT_LENGTH frames

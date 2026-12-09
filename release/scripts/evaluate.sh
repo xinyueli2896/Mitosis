@@ -41,7 +41,8 @@ complete() {   # every song has >= N_SAMPLES samples in the system's layout
 }
 
 SRC=(); SCORED=()
-for s in $ALL_SYSTEMS; do
+# EVAL_SYSTEMS="duet no_draft ...": score only these friendly names (default: all)
+for s in ${EVAL_SYSTEMS:-$ALL_SYSTEMS}; do
     id=$(system_id "$s"); found=
     for r in "$OUT_ROOT" ${EXTRA_ROOTS:-}; do
         if complete "$id" "$r"; then found="$r/$id"; break; fi
