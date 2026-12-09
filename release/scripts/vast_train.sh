@@ -35,6 +35,12 @@ setup() {
     # full requirements (wandb is imported unconditionally); pins keep the transformers 4.49 fork happy
     python -m pip -q install -r requirements.txt "huggingface_hub>=0.26,<1.0" "tokenizers>=0.21,<0.22" "setuptools<81"
     bash scripts/setup_transformers.sh
+    # import every module the training run loads (incl. lazy ones) so a missing package fails here
+    (cd duet && python -c "
+import cp_transformer_m2c_duet_block_diffusion, val_generate, moe_routing_monitor, dump_train_samples
+import pytorch_lightning.loggers, lightning.pytorch.loggers, tensorboard, wandb, scipy, matplotlib, pretty_midi, mido, joblib
+from pytorch_lightning.loggers import TensorBoardLogger
+import torch; print('[setup] imports OK; torch', torch.__version__, 'cuda', torch.cuda.is_available(), 'gpus', torch.cuda.device_count())")
 }
 
 data() {
