@@ -4073,6 +4073,9 @@ if __name__ == '__main__':
         limit_val_batches=args.limit_val_batches,
         check_val_every_n_epoch=None,
         gradient_clip_val=(args.gradient_clip_val if args.gradient_clip_val > 0 else None),
+        # ACCUM_GRAD=n: n micro-batches per optimizer step (one Colab GPU
+        # standing in for several cluster GPUs; max_steps counts updates)
+        accumulate_grad_batches=int(os.environ.get('ACCUM_GRAD') or 1),
         logger=(
             WandbLogger(
                 name=model_name, project='MusicMOE',

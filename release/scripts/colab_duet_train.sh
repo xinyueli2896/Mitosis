@@ -10,13 +10,14 @@
 #   bash scripts/colab_duet_train.sh status   # GPU, speed, last log lines, checkpoints
 #   bash scripts/colab_duet_train.sh resume   # setup + data + train + watch, for a fresh runtime
 #
-# The ciai run is 4 GPUs x batch 8; here one GPU at BATCH_SIZE=32 (same global
-# batch and LR). If that runs out of memory, BATCH_SIZE=16 MAX_LR=1e-4.
+# The ciai A3exp24 run was 4 GPUs x batch 8 (global 32); here 16 x ACCUM_GRAD 2.
+
 # The init ckpt/init/duet_experts_init.ckpt on HF was built with router prior 4
 # and per-stream LNs (init script defaults), i.e. the same file a3p builds for
 # ROUTER_PRIOR=4.0 STREAM_LN=1, so it is reused under a3p's name.
 # Knobs: SYSTEM (duet_experts_a3p), DRIVE (MyDrive/duet_experts_a3p),
-#   MIRROR_MIN, BATCH_SIZE (32), MAX_LR (1.4e-4), LR_TOTAL_STEPS (20000),
+#   MIRROR_MIN, BATCH_SIZE (16), ACCUM_GRAD (2), MAX_LR (1.4e-4), LR_TOTAL_STEPS (12000),
+#   SELF_COND_PROB (0.5), VAL_GEN_EVERY (1000), FREEZE_LOCAL (0),
 #   FREEZE_LOCAL (2), STREAM_LN (1), ROUTER_PRIOR (4.0), RUN_TAG (colab),
 #   HF_REPO (c0smic1atte/duet-experts-a3).
 set -euo pipefail
@@ -30,9 +31,12 @@ if [[ -z "${DRIVE:-}" ]]; then
     else DRIVE=/content/a3p_nodrive; echo "[colab_duet_train] Drive not mounted: using $DRIVE"; fi
 fi
 SYSTEM="${SYSTEM:-duet_experts_a3p}"
-export BATCH_SIZE="${BATCH_SIZE:-32}" MAX_LR="${MAX_LR:-1.4e-4}" LR_TOTAL_STEPS="${LR_TOTAL_STEPS:-20000}"
-export FREEZE_LOCAL="${FREEZE_LOCAL:-2}" STREAM_LN="${STREAM_LN:-1}" ROUTER_PRIOR="${ROUTER_PRIOR:-4.0}"
-export RUN_TAG="${RUN_TAG:-colab}" HF_REPO="${HF_REPO:-c0smic1atte/duet-experts-a3}"
+# defaults: the Dec 9 recipe (SELF_COND_PROB 0.5) at A3exp24's effective batch 32 on one
+# A100 80GB: 16 x ACCUM_GRAD 2 (batch 32 in one step does not fit; a T4 fits 4)
+export BATCH_SIZE="${BATCH_SIZE:-16}" ACCUM_GRAD="${ACCUM_GRAD:-2}" MAX_LR="${MAX_LR:-1.4e-4}" LR_TOTAL_STEPS="${LR_TOTAL_STEPS:-12000}"
+export SELF_COND_PROB="${SELF_COND_PROB:-0.5}" VAL_GEN_EVERY="${VAL_GEN_EVERY:-1000}"
+export FREEZE_LOCAL="${FREEZE_LOCAL:-0}" STREAM_LN="${STREAM_LN:-1}" ROUTER_PRIOR="${ROUTER_PRIOR:-4.0}"
+export RUN_TAG="${RUN_TAG:-colab_sc5}" HF_REPO="${HF_REPO:-c0smic1atte/duet-experts-a3}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 RUN="m2c_duet_block_diffusion_v1.2_large_gnl12_${SYSTEM}_melchord_${RUN_TAG}_batch_${BATCH_SIZE}_schedule"
 PROC='cp_transformer_m2c_duet_block_diffusion\.py'   # not the _combined.py inference
@@ -45,7 +49,8 @@ setup() {
 }
 
 data() {
-    local need=0 f
+    local need=0 f bb=ckpt/cp_transformer_v0.42_size1_batch_48_schedule.epoch.00.fin.ckpt
+    [[ -f "$D/$bb" ]] || python -c "from huggingface_hub import hf_hub_download as h; h('c0smic1atte/duet-melchord-dense', '${bb#ckpt/}', local_dir='$D/ckpt')"
     for f in data/pop909_melody_cp4_v2.pt data/pop909_chord_cp4_v2.pt ckpt/init/duet_experts_init.ckpt; do
         [[ -f "$D/$f" ]] || need=1
     done
