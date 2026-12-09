@@ -32,7 +32,9 @@ ngpu() { python -c "import torch; print(torch.cuda.device_count())"; }
 rundir() { ls -d "$D"/ckpt/*"${SYSTEM}"*"${RUN_TAG}"_batch_* 2>/dev/null | head -1; }
 
 setup() {
-    python -m pip -q install lightning pytorch_lightning pretty_midi mido joblib huggingface_hub tensorboard "setuptools<81"
+    # transformers 4.49 deps (the vast image lacks requests; hub 1.x drops the API it uses)
+    python -m pip -q install lightning pytorch_lightning pretty_midi mido joblib "huggingface_hub>=0.26,<1.0" \
+        requests regex tokenizers safetensors filelock pyyaml tqdm packaging tensorboard "setuptools<81"
     bash scripts/setup_transformers.sh
 }
 
