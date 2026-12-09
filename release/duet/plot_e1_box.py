@@ -99,6 +99,10 @@ GROUPS = [
         # are scored in the CSVs but left off every figure and table.
         ('D1',        'Duet\nw/o MoE (dense)',   'Duet\ndense'),
         ('A1',        'Duet\nw/o draft tokens',  'Duet\nw/o DT'),
+        # C1 (rebuttal, Dec 2026): A1 without the MoE as well, i.e. the
+        # backbone plus gated cross-stream attention only. In Table 1, left
+        # off Figure 2 (evaluate.sh FIG_EXCLUDE).
+        ('C1',        'Duet\nw/o draft tokens and MoE', 'Duet\nxattn'),
     ]),
     # The cascade arms (P-mc, P-cm) left the figures 2026-09-17, by
     # request; they are still scored and sit in the CSVs.
