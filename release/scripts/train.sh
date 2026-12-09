@@ -46,7 +46,7 @@
 # RUN_TAG (run-name suffix), WANDB=1 (log to Weights & Biases),
 # VAL_GEN_EVERY=N (duet systems: free-running generation + melody metrics every N steps, val_generate.py).
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-SYSTEM="${1:?usage: train.sh duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|duet_experts_a3|duet_experts_a3p|expert_mel|expert_chord|dense|no_draft|xattn_only|ss_finetuned|ss_scratch}"
+SYSTEM="${1:?usage: train.sh duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|duet_experts_a3|duet_experts_a3p|duet_experts_v2|expert_mel|expert_chord|dense|no_draft|xattn_only|ss_finetuned|ss_scratch}"
 system_id "$SYSTEM" >/dev/null
 
 NGPUS="$(n_gpus)"
@@ -62,7 +62,7 @@ launch() {   # launch <script.py> args...: python on one GPU, torchrun on severa
 wandb_flag() { [[ "${WANDB:-0}" == "1" ]] && echo "$1" || echo "$2"; }
 
 case "$SYSTEM" in
-duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|duet_experts_a3|duet_experts_a3p|dense)
+duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|duet_jf|duet_jfr|duet_jfm|duet_v3g|duet_jfmg|duet_jfme|duet_jfmeg|duet_jfms|duet_diffusion|duet_diffusion_joint|duet_diffusion_gatedjoint|duet_diffusion_gatedjoint_noquery|duet_jfmg_gatedjoint|duet_experts|duet_experts_frozen|duet_experts_a3|duet_experts_a3p|duet_experts_v2|dense)
     # Both Duet streams read cp4 tensors: MAX_POLYPHONY is the tokenizer's
     # budget and MELCHORD_CP selects data/${DUET_DATA}_*_cp${MELCHORD_CP}_v2.pt.
     # The checkpoint does not record it, so keep the two in step.
@@ -101,7 +101,7 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
         EXPERTS=(--moe_num_experts 4 --moe_topk 2)
         ABBR=$SYSTEM; STEPS="${LR_TOTAL_STEPS:-50000}"; LIMIT_VAL=25
         case "$SYSTEM" in
-        duet_experts|duet_experts_frozen|duet_experts_a3|duet_experts_a3p)
+        duet_experts|duet_experts_frozen|duet_experts_a3|duet_experts_a3p|duet_experts_v2)
             # The paper's Duet recipe, but each stream starts from its own
             # expert (expert_mel / expert_chord) instead of a copy of one
             # backbone: per-stream local modules and LayerNorms, half of
@@ -127,7 +127,7 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
                 # FREEZE_LOCAL=0 trains all, 1 freezes all.
                 MB=0; TWO=(--dual_local 1 --freeze_local "${FREEZE_LOCAL:-2}")
             fi
-            if [[ "$SYSTEM" == duet_experts_a3p ]]; then
+            if [[ "$SYSTEM" == duet_experts_a3p || "$SYSTEM" == duet_experts_v2 ]]; then
                 # duet_experts_a3 + a learnable router prior (+ROUTER_PRIOR,
                 # default 4, on each stream's own half of the pool), so at
                 # step 0 each stream computes exactly its own expert instead
@@ -139,6 +139,19 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
                 MB=1; TWO=(--dual_local "${DUAL_LOCAL:-1}" --freeze_local "${FREEZE_LOCAL:-2}")
                 [[ "${ROUTER_PRIOR:-4.0}" =~ ^0(\.0*)?$ ]] && MB=0
                 [[ "${STREAM_LN:-0}" == 1 ]] && TWO+=(--stream_ln 1)
+            fi
+            if [[ "$SYSTEM" == duet_experts_v2 ]]; then
+                # expert Duet v2 (Dec 9): a3p + bridges between the two
+                # experts' hidden spaces -- cross-pair low-rank Q/K/V
+                # (CROSS_LORA_RANK, B=0 init), SHARED_EXPERTS backbone-copy
+                # experts both streams can route to (router prior
+                # SHARED_PRIOR), and staged alignment: bridge-only updates
+                # for BRIDGE_WARMUP steps, then the experts at
+                # BACKBONE_LR_MULT x LR. SCP 0.5 (1.0 collapsed the melody).
+                DRAFT=(--self_cond_prob "${SELF_COND_PROB:-0.5}")
+                EXPERTS=(--moe_num_experts $((4 + ${SHARED_EXPERTS:-2})) --moe_topk 2)
+                TWO+=(--cross_lora_rank "${CROSS_LORA_RANK:-16}" --shared_experts "${SHARED_EXPERTS:-2}"
+                      --bridge_warmup_steps "${BRIDGE_WARMUP:-1500}" --backbone_lr_mult "${BACKBONE_LR_MULT:-0.3}")
             fi ;;
         duet_stale)
             DRAFT=(--self_cond_prob 1.0 --sc_ar_frac 1.0 --sc_ar_free_run
@@ -264,9 +277,17 @@ duet|duet_stale|duet_v2|duet_v2c48|duet_prev|duet_v3|duet_v3r|duet_v3h|duet_v3o|
     [[ "$SYSTEM" == duet_experts* ]] && INIT="ckpt/init/duet_experts${DS_SUFFIX}_init.ckpt"   # both arms share it
     [[ "$SYSTEM" == duet_experts_a3 ]] && INIT="ckpt/init/duet_experts_a3${DS_SUFFIX}_init.ckpt"
     A3ARCH=(); [[ "$SYSTEM" == duet_experts_a3 ]] && A3ARCH=(--stream_ln 0 --router_prior 0)
-    if [[ "$SYSTEM" == duet_experts_a3p ]]; then
+    if [[ "$SYSTEM" == duet_experts_a3p || "$SYSTEM" == duet_experts_v2 ]]; then
         INIT="ckpt/init/duet_experts_a3p_prior${ROUTER_PRIOR:-4.0}_ln${STREAM_LN:-0}${DS_SUFFIX}_init.ckpt"
         A3ARCH=(--stream_ln "${STREAM_LN:-0}")
+    fi
+    if [[ "$SYSTEM" == duet_experts_v2 && -z "${INIT_CKPT:-}" ]]; then
+        # the a3p init (4 experts) + SHARED_EXPERTS backbone FFN copies
+        V2SRC="$INIT"
+        INIT="ckpt/init/duet_experts_v2_prior${ROUTER_PRIOR:-4.0}_ln${STREAM_LN:-0}_s${SHARED_EXPERTS:-2}_p${SHARED_PRIOR:-3.5}${DS_SUFFIX}_init.ckpt"
+        need "$V2SRC" "build the a3p init first (train.sh duet_experts_a3p, or vast_train.sh data)"
+        [[ -f "$INIT" ]] || python make_shared_expert_init.py --src "$V2SRC" --backbone "$BACKBONE" \
+            --shared "${SHARED_EXPERTS:-2}" --shared_prior "${SHARED_PRIOR:-3.5}" --output "$INIT"
     fi
     # INIT_CKPT=<path>: start from this init instead (it must exist and
     # match the system's architecture, e.g. a make_hybrid_init.py output)

@@ -509,6 +509,8 @@ class M2CDuetBlockDiffusion(M2CDuetBlockAttn):
                  jm_t_min=0.0, jm_t_max=1.0, global_joint_attn=False,
                  ema_decay=0.0, moe_z_loss_weight=0.0, no_query=False,
                  dual_local=False, stream_ln=False, freeze_local=False,
+                 bridge_warmup_steps=0, backbone_lr_mult=1.0,
+                 shared_experts=0,
                  **kwargs):
         super().__init__(*args, **kwargs)
         self.diffusion_K = int(diffusion_K)
@@ -1145,6 +1147,88 @@ class M2CDuetBlockDiffusion(M2CDuetBlockAttn):
             for layer in self.global_layers:
                 layer.query_block_mode = True
         self._setup_two_backbones(dual_local, stream_ln, freeze_local)
+        self._setup_staged_alignment(bridge_warmup_steps, backbone_lr_mult,
+                                     shared_experts)
+
+    # ------------------------------------------------------------------
+    # Staged alignment (expert Duet v2, 2026-12-09).
+    #
+    # Two independently finetuned experts start in hidden spaces that have
+    # drifted apart, so the parts that join them have to learn to translate
+    # before the experts themselves move. BRIDGE parameters are everything
+    # that connects or routes between the streams:
+    #   cross/frame gates (gate_m/gate_c/gate_fm/gate_fc, attention and
+    #   router alike), cross-pair low-rank Q/K/V corrections (lq_/lk_/lv_),
+    #   the router prior (modality_bias), draft-slot embeddings (k_emb_*,
+    #   mask_*_emb), sos_offset_*, and the SHARED experts (the last
+    #   shared_experts FFNs of every MoE pool, backbone copies both streams
+    #   can route to).
+    # Stage A (global_step < bridge_warmup_steps): only bridge parameters
+    # are updated -- the other gradients are dropped after backward, so
+    # AdamW skips those parameters entirely (no moment, no decay).
+    # Stage B: everything trains; the non-bridge (expert) parameters run
+    # at backbone_lr_mult x the LR of the bridge group (one OneCycle
+    # schedule, two max_lr values).
+    # bridge_warmup_steps=0 and backbone_lr_mult=1 is the old behaviour.
+    # ------------------------------------------------------------------
+    _BRIDGE_KEYS = ('.gate_m.', '.gate_c.', '.gate_fm.', '.gate_fc.',
+                    '.lq_', '.lk_', '.lv_', 'modality_bias', 'k_emb_',
+                    'mask_m_emb', 'mask_c_emb', 'sos_offset_')
+
+    def _setup_staged_alignment(self, bridge_warmup_steps, backbone_lr_mult,
+                                shared_experts):
+        self.bridge_warmup_steps = int(bridge_warmup_steps)
+        self.backbone_lr_mult = float(backbone_lr_mult)
+        self.shared_experts = int(shared_experts)
+        self.register_buffer('shared_experts_flag',
+                             torch.tensor(self.shared_experts))
+        E = int(getattr(self.global_layers[0].ffn, 'num_experts', 1) or 1)
+        if self.shared_experts and self.shared_experts >= E:
+            raise ValueError(f'shared_experts={self.shared_experts} needs '
+                             f'more than that many experts (pool has {E})')
+        self._shared_lo = E - self.shared_experts
+
+    def _is_bridge_param(self, name):
+        if any(k in name for k in self._BRIDGE_KEYS):
+            return True
+        if self.shared_experts and ('.ffn.fc1.' in name or '.ffn.fc2.' in name):
+            j = int(name.split('.ffn.fc')[1].split('.')[1])
+            return j >= self._shared_lo
+        return False
+
+    def configure_optimizers(self):
+        if self.bridge_warmup_steps <= 0 and self.backbone_lr_mult == 1.0:
+            return super().configure_optimizers()
+        bridge, rest = [], []
+        for n, p in self.named_parameters():
+            if p.requires_grad:
+                (bridge if self._is_bridge_param(n) else rest).append(p)
+        self._stage_a_params = rest
+        print(f'[staged] bridge params {sum(p.numel() for p in bridge)/1e6:.1f}M, '
+              f'expert params {sum(p.numel() for p in rest)/1e6:.1f}M; '
+              f'bridge-only for {self.bridge_warmup_steps} steps, then experts '
+              f'at {self.backbone_lr_mult} x LR')
+        total = self.lr_total_steps if self.lr_total_steps is not None else MAX_STEPS
+        lrs = [self.max_lr, self.max_lr * self.backbone_lr_mult]
+        opt = torch.optim.AdamW([{'params': bridge, 'lr': lrs[0]},
+                                 {'params': rest, 'lr': lrs[1]}], lr=self.max_lr)
+        sched = torch.optim.lr_scheduler.OneCycleLR(
+            opt, max_lr=lrs, total_steps=total, pct_start=self.lr_pct_start)
+        return {'optimizer': opt,
+                'lr_scheduler': {'scheduler': sched, 'interval': 'step'}}
+
+    def on_after_backward(self):
+        hook = getattr(super(), 'on_after_backward', None)
+        if callable(hook):
+            hook()
+        if (self.bridge_warmup_steps > 0
+                and int(self.global_step) < self.bridge_warmup_steps):
+            for p in getattr(self, '_stage_a_params', ()):
+                p.grad = None
+            if int(self.global_step) == 0 and not getattr(self, '_stage_a_said', False):
+                self._stage_a_said = True
+                print(f'[staged] stage A: bridge-only updates until step '
+                      f'{self.bridge_warmup_steps}')
 
     # ------------------------------------------------------------------
     # Two-backbone Duet (duet_experts, 2026-12-05). See the class
@@ -3646,6 +3730,18 @@ if __name__ == '__main__':
                         help='A.11: partner-agreement discrimination head on '
                              'the conditional-slot pairs. Needs '
                              '--cond_slot_prob > 0.')
+    parser.add_argument('--bridge_warmup_steps', type=int, default=0,
+                        help='Staged alignment: for this many steps update '
+                             'only the bridge parameters (gates, cross-pair '
+                             'low-rank Q/K/V, router prior, draft embeddings, '
+                             'shared experts); the experts start after. 0 = off.')
+    parser.add_argument('--backbone_lr_mult', type=float, default=1.0,
+                        help='Staged alignment: LR multiplier of the non-bridge '
+                             '(expert) parameters relative to --max_lr.')
+    parser.add_argument('--shared_experts', type=int, default=0,
+                        help='The last N experts of each MoE pool are shared '
+                             'backbone copies (make_shared_expert_init.py); '
+                             'they count as bridge parameters.')
     parser.add_argument('--cross_lora_rank', type=int, default=0,
                         help='Give the two cross-stream pathways their own '
                              'Q/K/V projections as rank-r corrections of '
@@ -3885,6 +3981,9 @@ if __name__ == '__main__':
         dual_local=bool(args.dual_local),
         stream_ln=bool(args.stream_ln),
         freeze_local=int(args.freeze_local),
+        bridge_warmup_steps=args.bridge_warmup_steps,
+        backbone_lr_mult=args.backbone_lr_mult,
+        shared_experts=args.shared_experts,
         agree_head=bool(args.agree_head),
         cross_lora_rank=args.cross_lora_rank,
         moe_expert_lora_rank=args.moe_expert_lora_rank,

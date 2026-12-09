@@ -39,6 +39,10 @@ else
 export MAX_LR="${MAX_LR:-1.4e-4}" LR_TOTAL_STEPS="${LR_TOTAL_STEPS:-12000}"
 export SELF_COND_PROB="${SELF_COND_PROB:-0.5}" VAL_GEN_EVERY="${VAL_GEN_EVERY:-1000}"
 export FREEZE_LOCAL="${FREEZE_LOCAL:-0}" STREAM_LN=1 ROUTER_PRIOR=4.0
+# SYSTEM=duet_experts_v2: the same recipe + cross-pair low-rank Q/K/V, 2 shared
+# backbone experts and staged alignment (train.sh knobs CROSS_LORA_RANK,
+# SHARED_EXPERTS, SHARED_PRIOR, BRIDGE_WARMUP, BACKBONE_LR_MULT); same data.
+[[ "$SYSTEM" == duet_experts_v2 ]] && RUN_TAG="${RUN_TAG:-vast_v2}"
 export RUN_TAG="${RUN_TAG:-vast_sc5}" HF_REPO="${HF_REPO:-c0smic1atte/duet-experts-a3}"
 LOG="$REL/logs/vast_train.log"; PROC='cp_transformer_m2c_duet_block_diffusion\.py'
 fi

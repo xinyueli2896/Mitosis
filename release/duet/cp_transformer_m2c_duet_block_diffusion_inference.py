@@ -240,6 +240,14 @@ def load_model(ckpt_path, model_size='large', with_velocity=False,
             break
     print(f'[load_model] moe_expert_lora_rank={moe_expert_lora_rank}'
           f'{" (low-rank experts over one shared FFN)" if moe_expert_lora_rank else ""}')
+    # Expert pool size: the full-copy pool's fc1.<j> keys ARE the count
+    # (a pool with shared backbone experts has more than the default 4).
+    _ids = [int(k.split('.ffn.fc1.')[1].split('.')[0]) for k in state_dict_keys
+            if k.startswith('global_layers.0.ffn.fc1.') and k.endswith('.weight')]
+    if _ids and max(_ids) + 1 != moe_num_experts:
+        print(f'[load_model] moe_num_experts={max(_ids) + 1} (from the ckpt; '
+              f'{moe_num_experts} was passed)')
+        moe_num_experts = max(_ids) + 1
     if diffusion_K is None:
         for key, name in (('k_emb_m.weight', 'k_emb_m'),
                           ('k_emb_c.weight', 'k_emb_c')):
