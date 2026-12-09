@@ -16,20 +16,38 @@
 #   bash scripts/vast_train.sh status    # GPUs, last log lines, val_gen metrics, checkpoints
 #   HF_TOKEN=hf_... bash scripts/vast_train.sh upload   # best + last ckpt (slim) -> HF_REPO
 #   bash scripts/vast_train.sh all       # setup + data + train
-# Knobs: NGPU (all visible), BATCH_SIZE (per GPU; default 32/NGPU), MAX_LR, LR_TOTAL_STEPS,
+# C1 cross-attention-only ablation: SYSTEM=xattn_only bash scripts/vast_train.sh all
+#   (1 GPU, batch 8, lr 7e-5, 50k schedule stopped at STOP_STEP=4000; log logs/vast_xattn.log)
+# Knobs: SYSTEM, STOP_STEP (xattn_only), NGPU (all visible), BATCH_SIZE (per GPU; default 32/NGPU), MAX_LR, LR_TOTAL_STEPS,
 #   SELF_COND_PROB, RUN_TAG (vast_sc5), HF_REPO (c0smic1atte/duet-experts-a3).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 REL="$PWD"; D="$REL/duet"
-SYSTEM=duet_experts_a3p
+SYSTEM="${SYSTEM:-duet_experts_a3p}"
+if [[ "$SYSTEM" == xattn_only ]]; then
+    # C1 (rebuttal: cross-attention only, no drafts, no MoE). No draft slots,
+    # so SELF_COND_PROB does not apply. Same recipe as the cluster run
+    # (global batch 8, MAX_LR 7e-5, 50k-step LR schedule), stopped at
+    # STOP_STEP: val loss bottomed at step 1k and only rose after.
+    # One GPU is enough (batch 8 used 15.6 GB on an A100).
+    export NGPU="${NGPU:-1}"
+    export MAX_LR="${MAX_LR:-7e-5}" LR_TOTAL_STEPS="${LR_TOTAL_STEPS:-50000}" STOP_STEP="${STOP_STEP:-4000}"
+    export BATCH_SIZE="${BATCH_SIZE:-$((8 / NGPU))}"
+    export RUN_TAG="${RUN_TAG:-xattn_only}" HF_REPO="${HF_REPO:-c0smic1atte/duet-experts-a3}"
+    LOG="$REL/logs/vast_xattn.log"; PROC='cp_transformer_m2c_intra_cross_attn\.py'
+else
 export MAX_LR="${MAX_LR:-1.4e-4}" LR_TOTAL_STEPS="${LR_TOTAL_STEPS:-12000}"
 export SELF_COND_PROB="${SELF_COND_PROB:-0.5}" VAL_GEN_EVERY="${VAL_GEN_EVERY:-1000}"
 export FREEZE_LOCAL="${FREEZE_LOCAL:-0}" STREAM_LN=1 ROUTER_PRIOR=4.0
 export RUN_TAG="${RUN_TAG:-vast_sc5}" HF_REPO="${HF_REPO:-c0smic1atte/duet-experts-a3}"
 LOG="$REL/logs/vast_train.log"; PROC='cp_transformer_m2c_duet_block_diffusion\.py'
+fi
 mkdir -p "$REL/logs"
 ngpu() { python -c "import torch; print(torch.cuda.device_count())"; }
-rundir() { ls -d "$D"/ckpt/*"${SYSTEM}"*"${RUN_TAG}"_batch_* 2>/dev/null | head -1; }
+rundir() {
+    if [[ "$SYSTEM" == xattn_only ]]; then ls -d "$D"/ckpt/m2c_intra_cross_attn_*_"${RUN_TAG}"_batch_*_schedule 2>/dev/null | head -1
+    else ls -d "$D"/ckpt/*"${SYSTEM}"*"${RUN_TAG}"_batch_* 2>/dev/null | head -1; fi
+}
 
 setup() {
     # full requirements (wandb is imported unconditionally); pins keep the transformers 4.49 fork happy
@@ -46,9 +64,15 @@ import torch; print('[setup] imports OK; torch', torch.__version__, 'cuda', torc
 data() {
     local bb=cp_transformer_v0.42_size1_batch_48_schedule.epoch.00.fin.ckpt
     [[ -f "$D/ckpt/$bb" ]] || python -c "from huggingface_hub import hf_hub_download as h; h('c0smic1atte/duet-melchord-dense', '$bb', local_dir='$D/ckpt')"
+    if [[ "$SYSTEM" == xattn_only ]]; then
+        [[ -f "$D/data/pop909_melody_cp4_v2.pt" && -f "$D/data/pop909_chord_cp4_v2.pt" ]] || \
+            HF_REPO=c0smic1atte/duet-experts-a3 bash scripts/download.sh 'data/*'
+        ls -la "$D/data"; return
+    fi
     [[ -f "$D/data/pop909_melody_cp4_v2.pt" && -f "$D/ckpt/init/duet_experts_init.ckpt" ]] || \
         HF_REPO=c0smic1atte/duet-experts-a3 bash scripts/download.sh 'data/*' 'ckpt/init/duet_experts_init.ckpt'
     # the HF expert init was built with router prior 4 + per-stream LNs = a3p's file
+    # (xattn_only builds its own init from the backbone in train.sh)
     local init="$D/ckpt/init/duet_experts_a3p_prior4.0_ln1_init.ckpt"
     [[ -f "$init" ]] || cp "$D/ckpt/init/duet_experts_init.ckpt" "$init"
     ls -la "$D/data" "$D/ckpt/init"
@@ -59,7 +83,7 @@ train() {
     local n="${NGPU:-$(ngpu)}"
     export BATCH_SIZE="${BATCH_SIZE:-$((32 / n))}"   # keep the global batch at 32 (8 GPUs -> 4 each)
     export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-$(seq -s, 0 $((n - 1)))}"
-    echo "[train] $(date -u) $SYSTEM on $n GPU(s) x batch $BATCH_SIZE, SELF_COND_PROB $SELF_COND_PROB, $LR_TOTAL_STEPS steps" | tee -a "$LOG"
+    echo "[train] $(date -u) $SYSTEM on $n GPU(s) x batch $BATCH_SIZE, lr $MAX_LR, SELF_COND_PROB ${SELF_COND_PROB:-n/a}, $LR_TOTAL_STEPS-step schedule, stop ${STOP_STEP:-at end}" | tee -a "$LOG"
     setsid nohup bash scripts/train.sh "$SYSTEM" >> "$LOG" 2>&1 < /dev/null &
     echo "[train] started (pid $!); bash scripts/vast_train.sh status"
 }

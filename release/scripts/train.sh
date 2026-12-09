@@ -366,6 +366,7 @@ no_draft|xattn_only)
         --time_rope_aligned 1 --gradient_clip_val 1.0 --aux_loss_weight 0.01 \
         --moe_monitor_every_n_steps "$MON" --dump_samples_dir "temp/train_samples_$SYSTEM$DS_SUFFIX" \
         --gate_init_bias -10.0 \
+        ${STOP_STEP:+--stop_step "$STOP_STEP"} \
         ${RUN_TAG:+--run_tag "$RUN_TAG"} $(wandb_flag --wandb "") \
         "${START[@]}"
     ;;
