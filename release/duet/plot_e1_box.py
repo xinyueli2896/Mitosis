@@ -103,6 +103,10 @@ GROUPS = [
         # backbone plus gated cross-stream attention only. In Table 1, left
         # off Figure 2 (evaluate.sh FIG_EXCLUDE).
         ('C1',        'Duet\nw/o draft tokens and MoE', 'Duet\nxattn'),
+        # A3exp24p (rebuttal, Dec 2026): Duet whose two streams start from
+        # a melody-only and a chord-only finetuned expert (train.sh
+        # duet_experts_a3p, SELF_COND_PROB 0.5). Scored in results/E1_sc5_*.
+        ('A3exp24p',  'Duet\n(expert-initialised)', 'Duet\nexpert'),
     ]),
     # The cascade arms (P-mc, P-cm) left the figures 2026-09-17, by
     # request; they are still scored and sit in the CSVs.
@@ -215,6 +219,7 @@ SYSTEM_COLOR = {
     'D1':        '#f7c452',        # lighter gold
     'A1':        '#fbdc95',        # lighter still
     'C1':        '#b8964a',        # muted ochre: w/o drafts AND MoE (rebuttal)
+    'A3exp24p':  '#d9822b',        # orange: expert-initialised Duet (rebuttal)
     'S-scratch': PALETTE['slate'],
     'S1':        '#93b9ea',        # lighter slate
     'WSfv4':     PALETTE['maroon'],
