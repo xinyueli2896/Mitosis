@@ -90,7 +90,7 @@ infer() {
     bash scripts/stage_prompts.sh
     local n="${NGPU:-$(ngpu)}" i
     for ((i = 0; i < n; i++)); do
-        CUDA_VISIBLE_DEVICES=$i SHARD=$((i + 1))/$n CKPT="$r/" setsid nohup bash scripts/generate.sh "$SYSTEM" \
+        CUDA_VISIBLE_DEVICES=$i SHARD=$i/$n CKPT="$r/" setsid nohup bash scripts/generate.sh "$SYSTEM" \
             > "$REL/logs/vast_infer_$i.log" 2>&1 < /dev/null &
     done
     echo "[infer] $n shards started; bash scripts/vast_train.sh istatus"
