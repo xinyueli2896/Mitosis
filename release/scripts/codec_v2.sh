@@ -15,7 +15,8 @@
 #           from ckpt/$RUN_NAME/last.ckpt.
 #   diag    threshold sweep on maestro_val_midi_r (midi_rvq.py eval), then
 #           codec_diag.py on MAESTRO val + Aria held-out pieces at every
-#           depth in DEPTHS (8 12 16), json in temp/codec_diag/$RUN_NAME.
+#           depth in DEPTHS (8 12 16), json in temp/codec_diag/$RUN_NAME, plus
+#           per-codebook usage (step 4: SimVQ/FSQ if a level uses < 95%).
 #
 # Knobs: ARIA_DIR (/nfs-stor/xinyue.li/data/aria-midi/deduped),
 #   POP909_DIR (/nfs-stor/xinyue.li/data/POP909-Dataset/POP909),
@@ -81,6 +82,9 @@ for f in sorted(glob.glob(sys.argv[1] + '/diag_*.json')):
     d = json.load(open(f))
     print(f"{f.rsplit('/', 1)[1][5:-5]:32s} P {d['precision']:.3f} R {d['recall']:.3f} F1 {d['f1']:.3f} "
           f"offset F1 {d['f1_offset']:.3f}")
+u = json.load(open(sorted(glob.glob(sys.argv[1] + '/diag_maestro*_q*.json'))[0])).get('codebook_usage', {})
+print('codebook usage (MAESTRO val, share of codes used / perplexity):')
+print('  ' + '  '.join(f"{q} {v['used']:.2f}/{v['perplexity']:.0f}" for q, v in u.items()))
 PY
     ;;
 *) echo "unknown stage '$STAGE' (data train diag)" >&2; exit 1 ;;

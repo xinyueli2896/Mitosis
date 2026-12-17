@@ -137,11 +137,17 @@ def main():
     piece_rows = []
     cache = []
     tpo = 0
+    code_hist = None  # [levels, n_codes] counts over every frame, at full depth (step-4 gate: SimVQ/FSQ if usage < 95%)
     for i in ids:
         n_frames = int(c.length_ms[i] // CODEC_MS) + 1
         roll = notes_to_roll(c.piece(i), 0, n_frames)
         ref = roll_to_note_list(roll)
         codes = encode_piece(model, piece_roller(model, c, i), n_frames, device)
+        cn = np.asarray(codes).reshape(-1, np.asarray(codes).shape[-1]).astype(np.int64)
+        if code_hist is None:
+            code_hist = np.zeros((cn.shape[1], model.hparams.n_codes), np.int64)
+        for q in range(cn.shape[1]):
+            code_hist[q] += np.bincount(cn[:, q], minlength=code_hist.shape[1])
         if a.depth:
             codes = codes[:, :a.depth]
         probs = decode_probs(model, codes, device)
@@ -209,6 +215,11 @@ def main():
            'missed_by_cause': {k: [v, round(v / max(1, nm), 3)] for k, v in miss_cause.items()},
            'spurious_by_kind': {k: [v, round(v / max(1, tot['est'] - tot['tp']), 3)] for k, v in spur.items()},
            'recall_by': {}, 'offset_err_frames': {}, 'velocity_bin_err': {}}
+    pr = code_hist / np.maximum(1, code_hist.sum(1, keepdims=True))
+    ent = -(pr * np.log2(np.where(pr > 0, pr, 1))).sum(1)
+    res['codebook_usage'] = {f'q{q}': {'used': round(float((code_hist[q] > 0).mean()), 4),
+                                       'perplexity': round(float(2 ** ent[q]), 1), 'bits': round(float(ent[q]), 3)}
+                             for q in range(len(code_hist))}
     edges = {'density': (DENS, '/s'), 'chord': (CHORD, ''), 'register': (REG, ''), 'velocity': (VEL, ''),
              'duration': (DUR, 'fr')}
     for f, (rc_, ms) in by.items():
