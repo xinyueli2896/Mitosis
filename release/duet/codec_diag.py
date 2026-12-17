@@ -49,8 +49,8 @@ def match(ref, est, tol=ONSET_TOL):
 def peak_notes(onset_p, frame_p, vel_bin, threshold, win=2, frame_threshold=0.5):
     """Like outputs_to_notes, but an onset is a local maximum of onset_p over +-win frames on its key
     (one onset per peak, however wide), so a lower threshold does not read a smeared onset twice."""
-    from scipy.ndimage import maximum_filter1d
-    peak = (onset_p >= threshold) & (onset_p >= maximum_filter1d(onset_p, 2 * win + 1, axis=1))
+    from midi_rvq import max_filter_rows
+    peak = (onset_p >= threshold) & (onset_p >= max_filter_rows(onset_p, win))
     peak[:, 1:] &= ~peak[:, :-1]  # a flat-topped peak is one onset
     act = frame_p > frame_threshold
     T = onset_p.shape[1]

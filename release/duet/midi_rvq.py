@@ -206,10 +206,16 @@ def notes_to_roll_v2(notes, key_dur, pedal_ms, start_ms, n_frames, stretch=1.0, 
     return roll
 
 
+def max_filter_rows(p, win):
+    """Running max over +-win frames along the last axis, edges clamped (scipy's maximum_filter1d, mode
+    'nearest', without needing scipy)."""
+    q = np.pad(p, [(0, 0)] * (p.ndim - 1) + [(win, win)], mode='edge')
+    return np.lib.stride_tricks.sliding_window_view(q, 2 * win + 1, axis=-1).max(-1)
+
+
 def _peaks(p, threshold, win=ONSET_J):
     """Local maxima over +-win frames per row, at or above threshold; a flat top counts once."""
-    from scipy.ndimage import maximum_filter1d
-    pk = (p >= threshold) & (p >= maximum_filter1d(p, 2 * win + 1, axis=1))
+    pk = (p >= threshold) & (p >= max_filter_rows(p, win))
     pk[:, 1:] &= ~pk[:, :-1]
     return pk
 
