@@ -20,6 +20,8 @@
 #   ar      AR v2 (midi_ar.py, cp layout) on the first CODEC_DEPTH (12) codebooks
 #           of CODEC_RUN's best checkpoint, which is pinned in
 #           ckpt/$AR_RUN/codec.txt on first start so a resume never swaps codecs.
+#           AR_ARCH (cp; rq = pre-norm Llama time axis fed the sum of codebook
+#           embeddings, the fix for cp's collapsed time axis, see train/global_std)
 #           AR_SIZE (2) AR_LR (3e-4) AR_DROPOUT (0) AR_FRAMES (3000 = 60 s)
 #           AR_BATCH (8) AR_ACCUM (1) AR_STEPS (120000). On a 40 GB A100 size 2
 #           needs AR_BATCH=4 AR_ACCUM=2 (batch 8 OOMs). One GPU (as on Colab); resubmit or
@@ -111,7 +113,7 @@ ar)
     echo "codec $C"
     nvidia-smi --query-gpu=index,name,memory.used --format=csv
     export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-    python midi_ar.py train --run_name "$AR_RUN" --codec "$C" --arch cp --size "${AR_SIZE:-2}" \
+    python midi_ar.py train --run_name "$AR_RUN" --codec "$C" --arch "${AR_ARCH:-cp}" --size "${AR_SIZE:-2}" \
         --lr "${AR_LR:-3e-4}" --dropout "${AR_DROPOUT:-0}" --codec_depth "${CODEC_DEPTH:-12}" --data "data/$ARIA" \
         --mix_data "data/$POP" --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
         --batch_size "${AR_BATCH:-8}" --accumulate "${AR_ACCUM:-1}" --max_steps "${AR_STEPS:-120000}" --workers "${WORKERS:-6}" --wandb "${WANDB:-0}"

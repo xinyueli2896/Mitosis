@@ -143,6 +143,8 @@ class MidiAR(L.LightningModule):
         self.log('train_loss', loss, prog_bar=True)
         for k, v in enumerate(per_k):
             self.log(f'train/ce_q{k}', v)
+        if getattr(self, '_g_std', None) is not None:  # cp layouts: ~0 means the time axis collapsed
+            self.log('train/global_std', self._g_std)
         return loss
 
     def validation_step(self, roll, i):
@@ -200,6 +202,27 @@ def _future_mask(n, device, dtype):
 
 
 
+class PreNormGlobal(nn.Module):
+    """Causal pre-norm (Llama-style: RMSNorm, RoPE, SwiGLU) transformer over frame vectors. Deep post-norm RoFormer
+    stacks collapsed here (every position the same output); pre-norm is what GPT/Llama, MusicGen and Moshi train."""
+
+    def __init__(self, hidden, layers, heads, inter, max_frames, dropout):
+        super().__init__()
+        from transformers import LlamaConfig, LlamaModel
+        cfg = LlamaConfig(vocab_size=1, hidden_size=hidden, num_hidden_layers=layers, num_attention_heads=heads,
+                          num_key_value_heads=heads, intermediate_size=inter, max_position_embeddings=max_frames,
+                          attention_dropout=dropout, rms_norm_eps=1e-6, rope_theta=10000.0)
+        self.net = LlamaModel(cfg)
+        self.net.embed_tokens = None  # inputs are frame vectors
+
+    def forward(self, x, past=None, use_cache=False):
+        """x [B, T, h] -> (outputs [B, T, h], cache); causal over T, continuing `past` when given."""
+        import transformers
+        kw = {'cache' if int(transformers.__version__.split('.')[0]) >= 5 else 'past_key_values': past}
+        o = self.net(inputs_embeds=x, use_cache=use_cache, **kw)
+        return o.last_hidden_state, past  # a DynamicCache is updated in place
+
+
 def _kv_cache():
     """A fresh KV cache for incremental decoding. transformers >= 5: the encoder takes a Cache that the caller owns
     (updated in place, returned only when passed in); 4.x: None, and each call returns the new tuple cache."""
@@ -208,6 +231,11 @@ def _kv_cache():
         from transformers import DynamicCache
         return DynamicCache()
     return None
+
+
+def _kv_cache_any():
+    from transformers import DynamicCache
+    return DynamicCache()
 
 
 def _cached(module, x, mask, past):
@@ -234,7 +262,8 @@ class MidiCP(L.LightningModule):
                  inter=[1024, 3072, 4096, 5120])
 
     def __init__(self, codec_ckpt, size=1, dropout=0.1, lr=1e-4, total_steps=500000, warmup=4000, context=50,
-                 max_frames=2048, local_layers=3, local_heads=8, local_inter=768, codec_depth=None):
+                 max_frames=2048, local_layers=3, local_heads=8, local_inter=768, codec_depth=None,
+                 global_arch='roformer', frame_input='encoder'):
         super().__init__()
         self.save_hyperparameters()
         from transformers.models.roformer.modeling_roformer import RoFormerConfig, RoFormerEncoder
@@ -246,10 +275,16 @@ class MidiCP(L.LightningModule):
         h = self.SIZES['hidden'][size]
         cfg = lambda **kw: RoFormerConfig(hidden_size=h, hidden_act='gelu', hidden_dropout_prob=dropout,
                                           attention_probs_dropout_prob=dropout, **kw)
-        self.model = RoFormerEncoder(cfg(num_hidden_layers=self.SIZES['layers'][size],
-                                         num_attention_heads=self.SIZES['heads'][size],
-                                         intermediate_size=self.SIZES['inter'][size],
-                                         max_position_embeddings=max_frames, is_decoder=True))
+        # global_arch 'llama' + frame_input 'sum' is the rq layout (RQ-Transformer / Moshi): a pre-norm time axis fed
+        # the sum of the frame's codebook embeddings; 'roformer' + 'encoder' is cp_transformer.py's original
+        if global_arch == 'llama':
+            self.model = PreNormGlobal(h, self.SIZES['layers'][size], self.SIZES['heads'][size],
+                                       self.SIZES['inter'][size], max_frames, dropout)
+        else:
+            self.model = RoFormerEncoder(cfg(num_hidden_layers=self.SIZES['layers'][size],
+                                             num_attention_heads=self.SIZES['heads'][size],
+                                             intermediate_size=self.SIZES['inter'][size],
+                                             max_position_embeddings=max_frames, is_decoder=True))
         local = dict(num_hidden_layers=local_layers, num_attention_heads=local_heads, intermediate_size=local_inter,
                      max_position_embeddings=self.K + 2)
         self.local_encoder = RoFormerEncoder(cfg(**local))
@@ -285,15 +320,33 @@ class MidiCP(L.LightningModule):
 
     def global_inputs(self, tok):
         B, T, K = tok.shape
+        if self.hparams.get('frame_input', 'encoder') == 'sum':
+            x = torch.cat([torch.full_like(tok.reshape(B * T, K)[:, :1], self.sos), tok.reshape(B * T, K)], 1)
+            emb = self.local_embedding(x)
+            return emb[:, 1:].sum(1).view(B, T, -1), emb[:, :-1]
         h, emb = self.local_encode(tok.reshape(B * T, K))
         return h.view(B, T, -1), emb
+
+    def run_global(self, h):
+        """Causal time axis over frame vectors h [B, T, h]."""
+        if isinstance(self.model, PreNormGlobal):
+            return self.model(h)[0]
+        return self.model(h, attention_mask=_future_mask(h.shape[1], h.device, h.dtype))[0]
+
+    def step_global(self, x, past, first):
+        """Incremental time axis: new frame vectors x [B, n, h] after `past` -> (outputs, cache)."""
+        if isinstance(self.model, PreNormGlobal):
+            return self.model(x, past=past if past is not None else _kv_cache_any(), use_cache=True)
+        mask = _future_mask(x.shape[1], x.device, x.dtype) if first and x.shape[1] > 1 else None
+        return _cached(self.model, x, mask, past)
 
     def losses(self, roll):
         tok = self.tokens(self.codes(roll))  # [B, T, K]
         B, T, K = tok.shape
         h, emb = self.global_inputs(tok)
         h = torch.cat([self.global_sos.to(h.dtype).expand(B, 1, -1), h[:, :-1]], 1)
-        h = self.model(h, attention_mask=_future_mask(T, h.device, h.dtype))[0]
+        h = self.run_global(h)
+        self._g_std = h.detach().float().std(1).mean()
         logits = self.local_logits(h.reshape(B * T, -1), emb).float().view(B, T, K, -1)
         # each position only competes within its own codebook
         logits = logits.view(B, T, K, K, self.V).diagonal(dim1=2, dim2=3).permute(0, 1, 3, 2)  # [B, T, K, V]
@@ -312,9 +365,10 @@ class MidiCP(L.LightningModule):
         if out:
             h = torch.cat([h, self.global_inputs(self.tokens(torch.stack(out, 1)))[0].to(h.dtype)], 1)
         past, nxt = _kv_cache(), h
+        if isinstance(self.model, PreNormGlobal):
+            past = None
         for t in range(len(out), n_frames):
-            mask = _future_mask(nxt.shape[1], dev, nxt.dtype) if t == len(out) and nxt.shape[1] > 1 else None
-            g, past = _cached(self.model, nxt, mask, past)
+            g, past = self.step_global(nxt, past, t == len(out))
             codes = self.sample_frame(g[:, -1], temperature, top_k)  # [B, K]
             out.append(codes)
             nxt = self.global_inputs(self.tokens(codes[:, None]))[0].to(g.dtype)
@@ -347,11 +401,12 @@ def train(args):
     if args.frames % st:
         raise SystemExit(f'--frames {args.frames} must be a multiple of the codec stride {st}')
     args.context = -(-args.context // st) * st  # whole code frames on each side
-    if args.arch == 'cp':
+    if args.arch in ('cp', 'rq'):
+        rq = dict(global_arch='llama', frame_input='sum') if args.arch == 'rq' else {}
         model = MidiCP(args.codec, size=args.size, dropout=args.dropout, lr=args.lr, total_steps=args.max_steps,
                        warmup=args.warmup, context=args.context, max_frames=max(2048, args.frames // st + 1),
-                       codec_depth=args.codec_depth)
-        arch = f'cp{args.size}'
+                       codec_depth=args.codec_depth, **rq)
+        arch = f'{args.arch}{args.size}'
     else:
         model = MidiAR(args.codec, d=args.d, layers=args.layers, heads=args.heads, dropout=args.dropout, lr=args.lr,
                        total_steps=args.max_steps, warmup=args.warmup, context=args.context,
@@ -457,8 +512,9 @@ def main():
     t.add_argument('--mix_data', default=None, help='a second corpus mixed in at --mix_frac, e.g. data/maestro_train_midi')
     t.add_argument('--mix_frac', type=float, default=0.15)
     t.add_argument('--val_data', default=None, help='e.g. data/maestro_val_midi')
-    t.add_argument('--arch', choices=['musicgen', 'cp'], default='musicgen',
-                   help='musicgen: delay pattern, one transformer; cp: cp_transformer.py layout (global + local)')
+    t.add_argument('--arch', choices=['musicgen', 'cp', 'rq'], default='musicgen',
+                   help='musicgen: delay pattern, one transformer; cp: cp_transformer.py layout (global + local); '
+                        'rq: cp with a pre-norm Llama time axis fed the sum of codebook embeddings (RQ-Transformer)')
     t.add_argument('--size', type=int, default=1, help='cp: cp_transformer.py size (0..3; 1 = 768 x 12)')
     t.add_argument('--d', type=int, default=1024)
     t.add_argument('--layers', type=int, default=24)

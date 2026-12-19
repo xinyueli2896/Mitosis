@@ -15,7 +15,7 @@ import transformers; print('torch', torch.__version__, 'transformers', transform
 dev = 'cuda' if torch.cuda.is_available() else 'cpu'
 m = midi_ar.MidiCP.load_from_checkpoint(a.ckpt, map_location='cpu', weights_only=False).to(dev)
 hp = m.hparams; K, V = m.K, m.V
-print('K', K, 'V', V, 'size', hp.size, 'lr', hp.lr, 'dropout', hp.dropout)
+print('K', K, 'V', V, 'global', hp.get('global_arch', 'roformer'), 'frame input', hp.get('frame_input', 'encoder'), 'size', hp.size, 'lr', hp.lr, 'dropout', hp.dropout)
 st = m.codec.stride
 win = a.frames + 2 * hp.context
 ds = iter(RollDataset(a.data, win, 4, split=a.split, seed=0, version=m.codec.hparams.get('roll_version', 1)))
@@ -27,7 +27,7 @@ for b in range(a.batches):
         tok = m.tokens(codes); B, T, _ = tok.shape
         h, emb = m.global_inputs(tok)
         h = torch.cat([m.global_sos.to(h.dtype).expand(B, 1, -1), h[:, :-1]], 1)
-        g = m.model(h, attention_mask=midi_ar._future_mask(T, h.device, h.dtype))[0]
+        g = m.run_global(h)
         logits = m.local_logits(g.reshape(B * T, -1), emb).float().view(B, T, K, K, V).diagonal(dim1=2, dim2=3).permute(0, 1, 3, 2)
     q0 = codes[..., 0].reshape(-1).long()
     cnt = torch.bincount(q0, minlength=V).float(); pr = cnt / cnt.sum()
