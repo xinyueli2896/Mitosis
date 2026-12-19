@@ -17,19 +17,34 @@
 #           codec_diag.py on MAESTRO val + Aria held-out pieces at every
 #           depth in DEPTHS (8 12 16), json in temp/codec_diag/$RUN_NAME, plus
 #           per-codebook usage (step 4: SimVQ/FSQ if a level uses < 95%).
+#   ar      AR v2 (midi_ar.py, cp layout) on the first CODEC_DEPTH (12) codebooks
+#           of CODEC_RUN's best checkpoint, which is pinned in
+#           ckpt/$AR_RUN/codec.txt on first start so a resume never swaps codecs.
+#           AR_SIZE (2) AR_LR (3e-4) AR_DROPOUT (0) AR_FRAMES (3000 = 60 s)
+#           AR_BATCH (8) AR_STEPS (120000). One GPU (as on Colab); resubmit or
+#           REQUEUE=1 resumes from ckpt/$AR_RUN/last.ckpt.
+#   ar_sample  MIDI samples of AR_RUN's lowest-val_loss checkpoint into
+#           temp/ar_samples/$AR_RUN: continuations (AR_PROMPT s of prompt,
+#           AR_SECONDS in all) of MAESTRO val, Aria val and POP909 val
+#           pieces, plus unconditional ones; N_SAMPLES each.
+#
+# Train the codec on ONE GPU at BATCH_SIZE=32: the 2-GPU DDP run learned far
+# slower (val_note_f1 0.48 vs 0.62 at 10k steps) for reasons not found yet.
 #
 # Knobs: ARIA_DIR (/nfs-stor/xinyue.li/data/aria-midi/deduped),
 #   POP909_DIR (/nfs-stor/xinyue.li/data/POP909-Dataset/POP909),
 #   MAESTRO_MIDI_ROOT (duet/data/maestro-v3.0.0-midi), ARIA_FILES (150000),
 #   RUN_NAME (rvq_aria_pop909_r2q16d_s4), MIX_FRAC (0.2), DIAG_PIECES (30)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-STAGE="${1:?usage: codec_v2.sh data|train|diag}"
+STAGE="${1:?usage: codec_v2.sh data|train|diag|ar|ar_sample}"
 
 ARIA="aria_colab_r"; POP="pop909_midi_r"; MAE="maestro_val_midi_r"
 RUN_NAME="${RUN_NAME:-rvq_aria_pop909_r2q16d_s4}"
+CODEC_RUN="${CODEC_RUN:-rvq_r2q16d_1gpu_test}"   # the 1-GPU v2b codec (MAESTRO F1 .928 at 12 codebooks)
+AR_RUN="${AR_RUN:-ar_v2b_q12_cp2}"
 
-best_ckpt() {  # the highest val_note_f1 checkpoint of the run
-    ls "ckpt/$RUN_NAME"/*val_note_f1=*.ckpt 2>/dev/null \
+best_ckpt() {  # the highest val_note_f1 checkpoint of run $1 (default RUN_NAME)
+    ls "ckpt/${1:-$RUN_NAME}"/*val_note_f1=*.ckpt 2>/dev/null \
         | sed 's/.*val_note_f1=\([0-9.]*\)\.ckpt$/\1 &/' | sort -g | tail -1 | cut -d' ' -f2-
 }
 
@@ -87,5 +102,37 @@ print('codebook usage (MAESTRO val, share of codes used / perplexity):')
 print('  ' + '  '.join(f"{q} {v['used']:.2f}/{v['perplexity']:.0f}" for q, v in u.items()))
 PY
     ;;
-*) echo "unknown stage '$STAGE' (data train diag)" >&2; exit 1 ;;
+ar)
+    for c in $ARIA $POP; do need "data/$c.keydur.bin" "run codec_v2.sh data first"; done
+    mkdir -p "ckpt/$AR_RUN"; pin="ckpt/$AR_RUN/codec.txt"
+    if [[ -f "$pin" ]]; then C=$(cat "$pin"); else C=${CODEC_CKPT:-$(best_ckpt "$CODEC_RUN")}; echo "$C" > "$pin"; fi
+    [[ -f "$C" ]] || { echo "ERROR: codec '$C' (pinned in $pin) not found" >&2; exit 1; }
+    echo "codec $C"
+    nvidia-smi --query-gpu=index,name,memory.used --format=csv
+    python midi_ar.py train --run_name "$AR_RUN" --codec "$C" --arch cp --size "${AR_SIZE:-2}" \
+        --lr "${AR_LR:-3e-4}" --dropout "${AR_DROPOUT:-0}" --codec_depth "${CODEC_DEPTH:-12}" --data "data/$ARIA" \
+        --mix_data "data/$POP" --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
+        --batch_size "${AR_BATCH:-8}" --max_steps "${AR_STEPS:-120000}" --workers "${WORKERS:-6}" --wandb "${WANDB:-0}"
+    ;;
+ar_sample)
+    C=$(cat "ckpt/$AR_RUN/codec.txt")
+    A=$(ls "ckpt/$AR_RUN"/*val_loss=*.ckpt 2>/dev/null \
+        | sed 's/.*val_loss=\([0-9.]*\)\.ckpt$/\1 &/' | sort -g | head -1 | cut -d' ' -f2-)
+    [[ -n "$A" ]] || { echo "ERROR: no val_loss checkpoint in ckpt/$AR_RUN" >&2; exit 1; }
+    echo "AR $A"; echo "codec $C"
+    J=$(ls "${C%.ckpt}".eval_$MAE.json 2>/dev/null | head -1)
+    read TH GAP < <(python -c "import json,sys;d=json.load(open(sys.argv[1])) if sys.argv[1] else {};print(d.get('threshold',0.8),d.get('min_gap',2))" "$J")
+    echo "read-out: threshold $TH, min_gap $GAP"
+    OUT="temp/ar_samples/$AR_RUN"
+    common=(--ckpt "$A" --codec "$C" --n "${N_SAMPLES:-8}" --seconds "${AR_SECONDS:-30}" --temperature "${TEMP:-1.0}"
+            --top_k "${TOP_K:-250}" --threshold "$TH" --min_gap "$GAP")
+    # $MAE is held out whole; $ARIA's val pieces were never trained on; $POP was mixed in whole
+    for c in $MAE:all $ARIA:val $POP:val; do
+        python midi_ar.py sample "${common[@]}" --data "data/${c%%:*}" --split "${c##*:}" \
+            --out "$OUT/${c%%:*}" --prompt_seconds "${AR_PROMPT:-10}"
+    done
+    python midi_ar.py sample "${common[@]}" --out "$OUT/unconditional"
+    echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -60
+    ;;
+*) echo "unknown stage '$STAGE' (data train diag ar ar_sample)" >&2; exit 1 ;;
 esac
