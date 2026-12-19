@@ -287,13 +287,15 @@ class MidiCP(L.LightningModule):
                                              max_position_embeddings=max_frames, is_decoder=True))
         local = dict(num_hidden_layers=local_layers, num_attention_heads=local_heads, intermediate_size=local_inter,
                      max_position_embeddings=self.K + 2)
-        self.local_encoder = RoFormerEncoder(cfg(**local))
+        # the sum frame input needs no local encoder (an unused module would also stop DDP)
+        self.local_encoder = RoFormerEncoder(cfg(**local)) if frame_input != 'sum' else None
         self.local_decoder = RoFormerEncoder(cfg(is_decoder=True, **local))
         self.local_embedding = nn.Embedding(self.K * self.V + 1, h)
         self.final_decoder = nn.Linear(h, self.K * self.V)
         self.global_sos = nn.Parameter(torch.randn(h))
         for m in (self.model, self.local_encoder, self.local_decoder, self.local_embedding, self.final_decoder):
-            m.apply(self._init)
+            if m is not None:
+                m.apply(self._init)
 
     # shared with the MusicGen layout: frozen-codec codes, logging, optimizer and schedule
     _init = staticmethod(MidiAR._init)
