@@ -21,7 +21,8 @@
 #           of CODEC_RUN's best checkpoint, which is pinned in
 #           ckpt/$AR_RUN/codec.txt on first start so a resume never swaps codecs.
 #           AR_SIZE (2) AR_LR (3e-4) AR_DROPOUT (0) AR_FRAMES (3000 = 60 s)
-#           AR_BATCH (8) AR_STEPS (120000). One GPU (as on Colab); resubmit or
+#           AR_BATCH (8) AR_ACCUM (1) AR_STEPS (120000). On a 40 GB A100 size 2
+#           needs AR_BATCH=4 AR_ACCUM=2 (batch 8 OOMs). One GPU (as on Colab); resubmit or
 #           REQUEUE=1 resumes from ckpt/$AR_RUN/last.ckpt.
 #   ar_sample  MIDI samples of AR_RUN's lowest-val_loss checkpoint into
 #           temp/ar_samples/$AR_RUN: continuations (AR_PROMPT s of prompt,
@@ -109,10 +110,11 @@ ar)
     [[ -f "$C" ]] || { echo "ERROR: codec '$C' (pinned in $pin) not found" >&2; exit 1; }
     echo "codec $C"
     nvidia-smi --query-gpu=index,name,memory.used --format=csv
+    export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
     python midi_ar.py train --run_name "$AR_RUN" --codec "$C" --arch cp --size "${AR_SIZE:-2}" \
         --lr "${AR_LR:-3e-4}" --dropout "${AR_DROPOUT:-0}" --codec_depth "${CODEC_DEPTH:-12}" --data "data/$ARIA" \
         --mix_data "data/$POP" --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
-        --batch_size "${AR_BATCH:-8}" --max_steps "${AR_STEPS:-120000}" --workers "${WORKERS:-6}" --wandb "${WANDB:-0}"
+        --batch_size "${AR_BATCH:-8}" --accumulate "${AR_ACCUM:-1}" --max_steps "${AR_STEPS:-120000}" --workers "${WORKERS:-6}" --wandb "${WANDB:-0}"
     ;;
 ar_sample)
     C=$(cat "ckpt/$AR_RUN/codec.txt")
