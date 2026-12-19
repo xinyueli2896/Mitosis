@@ -28,7 +28,7 @@ for b in range(a.batches):
         h, emb = m.global_inputs(tok)
         h = torch.cat([m.global_sos.to(h.dtype).expand(B, 1, -1), h[:, :-1]], 1)
         g = m.run_global(h)
-        logits = m.local_logits(g.reshape(B * T, -1), emb).float().view(B, T, K, K, V).diagonal(dim1=2, dim2=3).permute(0, 1, 3, 2)
+        logits = m.local_logits_own(g.reshape(B * T, -1), emb).float().view(B, T, K, V)
     q0 = codes[..., 0].reshape(-1).long()
     cnt = torch.bincount(q0, minlength=V).float(); pr = cnt / cnt.sum()
     ent = -(pr[pr > 0] * pr[pr > 0].log()).sum().item()

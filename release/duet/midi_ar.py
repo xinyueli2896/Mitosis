@@ -318,6 +318,14 @@ class MidiCP(L.LightningModule):
         out = self.local_decoder(x, attention_mask=_future_mask(x.shape[1], x.device, x.dtype))[0]
         return self.final_decoder(out)
 
+    def local_logits_own(self, h, emb):
+        """As local_logits, but only each position's own codebook: [N, K, V]. The same numbers as taking the
+        diagonal of local_logits, without materializing K x K x V logits (1.7 GB at K=12, batch 4)."""
+        x = torch.cat([h[:, None], emb[:, 1:]], 1)
+        out = self.local_decoder(x, attention_mask=_future_mask(x.shape[1], x.device, x.dtype))[0]
+        w = self.final_decoder.weight.view(self.K, self.V, -1).to(out.dtype)
+        return torch.einsum('nkh,kvh->nkv', out, w) + self.final_decoder.bias.view(self.K, self.V).to(out.dtype)
+
     def global_inputs(self, tok):
         B, T, K = tok.shape
         if self.hparams.get('frame_input', 'encoder') == 'sum':
@@ -347,9 +355,8 @@ class MidiCP(L.LightningModule):
         h = torch.cat([self.global_sos.to(h.dtype).expand(B, 1, -1), h[:, :-1]], 1)
         h = self.run_global(h)
         self._g_std = h.detach().float().std(1).mean()
-        logits = self.local_logits(h.reshape(B * T, -1), emb).float().view(B, T, K, -1)
         # each position only competes within its own codebook
-        logits = logits.view(B, T, K, K, self.V).diagonal(dim1=2, dim2=3).permute(0, 1, 3, 2)  # [B, T, K, V]
+        logits = self.local_logits_own(h.reshape(B * T, -1), emb).float().view(B, T, K, self.V)
         ce = F.cross_entropy(logits.permute(0, 3, 1, 2), tok - self.V * torch.arange(K, device=tok.device),
                              reduction='none')  # [B, T, K]
         per_k = ce.mean((0, 1))
