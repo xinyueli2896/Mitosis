@@ -592,6 +592,10 @@ if __name__ == '__main__':
     parser.add_argument('--ckpt_dir', type=str, default=None)
     parser.add_argument('--max_lr', type=float, default=1e-4)
     parser.add_argument('--lr_total_steps', type=int, default=None)
+    parser.add_argument('--stop_step', type=int, default=None,
+                        help='end training at this step while the LR schedule '
+                             'still spans lr_total_steps (an early stop that '
+                             'keeps the full run\'s schedule up to that point)')
     parser.add_argument('--gradient_clip_val', type=float, default=1.0)
     parser.add_argument('--aux_loss_weight', type=float, default=0.01)
     parser.add_argument('--eos_loss_weight', type=float, default=1.0)
@@ -766,7 +770,7 @@ if __name__ == '__main__':
     trainer = L.Trainer(
         devices=n_gpus,
         precision='bf16-mixed' if torch.cuda.is_available() else 32,
-        max_steps=(args.lr_total_steps if args.lr_total_steps is not None else MAX_STEPS),
+        max_steps=(args.stop_step or (args.lr_total_steps if args.lr_total_steps is not None else MAX_STEPS)),
         accelerator='gpu' if torch.cuda.is_available() else 'cpu',
         callbacks=[checkpoint_callback] + extra_callbacks,
         val_check_interval=args.val_check_interval,
