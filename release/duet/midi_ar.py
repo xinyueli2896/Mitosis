@@ -438,6 +438,9 @@ def train(args):
     ckpt = L.callbacks.ModelCheckpoint(monitor='val_loss', mode='min', save_top_k=3, save_last=True,
                                        enable_version_counter=False, dirpath=f'ckpt/{name}',
                                        filename=name + '.{step}.{val_loss:.4f}')
+    # last.ckpt every save_every steps too, so a preempted/requeued slice loses minutes, not a validation interval
+    keep = L.callbacks.ModelCheckpoint(dirpath=f'ckpt/{name}', save_top_k=0, save_last=True,
+                                       every_n_train_steps=args.save_every, enable_version_counter=False)
     resume = f'ckpt/{name}/last.ckpt'
     resume = resume if os.path.isfile(resume) else None
     if args.wandb:
@@ -452,7 +455,7 @@ def train(args):
         strategy = DDPStrategy(timeout=datetime.timedelta(hours=2))
     gpu = torch.cuda.is_available()
     trainer = L.Trainer(devices=-1 if gpu else 1, accelerator='gpu' if gpu else 'cpu',
-                        precision=('bf16-mixed' if torch.cuda.get_device_capability()[0] >= 8 else '16-mixed') if gpu else 32, max_steps=args.max_steps, callbacks=[ckpt],
+                        precision=('bf16-mixed' if torch.cuda.get_device_capability()[0] >= 8 else '16-mixed') if gpu else 32, max_steps=args.max_steps, callbacks=[ckpt, keep],
                         val_check_interval=args.val_every, limit_val_batches=args.val_batches,
                         check_val_every_n_epoch=None, gradient_clip_val=1.0, logger=logger,
                         accumulate_grad_batches=args.accumulate,
@@ -539,6 +542,7 @@ def main():
     t.add_argument('--stretch', type=float, default=0.1)
     t.add_argument('--val_every', type=int, default=2000)
     t.add_argument('--val_batches', type=int, default=20)
+    t.add_argument('--save_every', type=int, default=400, help='optimizer steps between last.ckpt saves (about 5 min for the size-2 rq run)')
     t.add_argument('--workers', type=int, default=6)
     t.add_argument('--run_name', default=None)
     t.add_argument('--wandb', type=int, default=0)
