@@ -481,12 +481,41 @@ class ResidualVQ(nn.Module):
         return q.transpose(1, 2)
 
 
+class LatentPrior(nn.Module):
+    """Small causal transformer that predicts the encoder latent of the next code frame from the earlier ones
+    (CRT, Ramanujan et al.: "When Worse is Better"). Trained jointly with the codec and thrown away after: its loss
+    pushes the encoder toward latents, and so codes, that an AR model finds easier to predict."""
+
+    def __init__(self, dim, width=256, layers=2, heads=4, max_len=4096):
+        super().__init__()
+        self.inp, self.out = nn.Linear(dim, width), nn.Linear(width, dim)
+        self.pos = nn.Embedding(max_len, width)
+        layer = nn.TransformerEncoderLayer(width, heads, 4 * width, dropout=0.0, batch_first=True, norm_first=True)
+        self.net = nn.TransformerEncoder(layer, layers)
+
+    def forward(self, z):
+        """z [B, D, T] -> prediction of z[..., t + 1] from z[..., :t + 1], [B, D, T - 1]."""
+        x = z.transpose(1, 2)[:, :-1]
+        T = x.shape[1]
+        h = self.inp(x) + self.pos(torch.arange(T, device=x.device))
+        mask = torch.triu(torch.full((T, T), float('-inf'), device=x.device), 1)
+        return self.out(self.net(h, mask=mask, is_causal=True)).transpose(1, 2)
+
+    @staticmethod
+    def loss(pred, z):
+        """Next-latent MSE divided by the latents' own variance, so shrinking z cannot lower it (our EMA codebooks
+        would follow a shrinking z). 1.0 = no better than predicting the mean."""
+        tgt = z[..., 1:].float()
+        return F.mse_loss(pred.float(), tgt) / tgt.var(dim=(0, 2)).mean().clamp(min=1e-6)
+
+
 class MidiRVQ(L.LightningModule):
     """roll_version 1: [3, 88, T] rolls (onset, pedal-extended frame, velocity).
     roll_version 2: [4, 89, T] rolls (soft onset, soft offset, key-down frame, velocity; row 88 the pedal)."""
 
     def __init__(self, n_q=4, n_codes=1024, dim=128, d=512, n_res=8, n_attn=4, lr=3e-4, total_steps=200000,
-                 onset_pos_weight=10.0, commit_weight=0.25, stride=1, q_dropout=0.0, min_q=None, roll_version=1):
+                 onset_pos_weight=10.0, commit_weight=0.25, stride=1, q_dropout=0.0, min_q=None, roll_version=1,
+                 prior_weight=0.0, prior_warmup=1000):
         super().__init__()
         self.save_hyperparameters()
         self.stride = stride  # roll frames per code frame (1: a code frame every 20 ms)
@@ -495,6 +524,8 @@ class MidiRVQ(L.LightningModule):
         self.enc = Stack(ch * self.rows, dim, d, n_res, n_attn, down=stride)
         self.rvq = ResidualVQ(n_q, n_codes, dim, q_dropout, min_q)
         self.dec = Stack(dim, self.rows * (self.n_bin + N_VEL), d, n_res, n_attn, up=stride)
+        # prior_weight > 0: CRT-style latent prior, weighted relative to the reconstruction loss (see losses)
+        self.prior = LatentPrior(dim) if prior_weight > 0 else None
 
     def encode(self, roll):
         """roll [B, C, rows, T] -> codes [B, T / stride, n_q] (T a multiple of stride)."""
@@ -531,7 +562,12 @@ class MidiRVQ(L.LightningModule):
         return self._heads(self.dec(q)), codes, commit
 
     def losses(self, roll):
-        heads, codes, commit = self(roll)
+        if self.prior is not None:
+            z = self.enc(roll.flatten(1, 2))
+            q, codes, commit = self.rvq(z)
+            heads = self._heads(self.dec(q))
+        else:
+            heads, codes, commit = self(roll)
         pw = torch.tensor(self.hparams.onset_pos_weight, device=roll.device)
         bce = F.binary_cross_entropy_with_logits
         vel = heads[-1]
@@ -553,6 +589,13 @@ class MidiRVQ(L.LightningModule):
         parts.update(velocity=l_vel, commit=commit)
         loss = sum(v for k, v in parts.items() if k not in ('velocity', 'commit')) + 0.5 * l_vel \
             + self.hparams.commit_weight * commit
+        if self.prior is not None:
+            nmse = LatentPrior.loss(self.prior(z), z)
+            # weight = prior_weight x the reconstruction loss's current size (no gradient through it), ramped in
+            # over prior_warmup steps: the prior's share of the objective stays fixed whatever the loss scales are
+            ramp = min(1.0, (self.global_step + 1) / max(1, self.hparams.prior_warmup)) if self.training else 1.0
+            loss = loss + self.hparams.prior_weight * ramp * loss.detach() * nmse
+            parts.update(prior_nmse=nmse)
         return loss, parts, heads, codes
 
     def training_step(self, roll, i):
@@ -572,6 +615,8 @@ class MidiRVQ(L.LightningModule):
     def validation_step(self, roll, i):
         loss, parts, heads, codes = self.losses(roll)
         self.log('val_loss', loss, sync_dist=True)
+        if 'prior_nmse' in parts:
+            self.log('val_prior_nmse', parts['prior_nmse'], sync_dist=True)
         f = self._f1s(roll, self._probs(heads))
         self.log('val_note_f1', float(f[:, 0].mean()), sync_dist=True)
         self.log('val_note_offset_f1', float(f[:, 1].mean()), sync_dist=True)
@@ -668,7 +713,13 @@ def train(args):
     v = args.roll_version
     model = MidiRVQ(n_q=args.n_q, n_codes=args.n_codes, dim=args.dim, d=args.d, n_res=args.n_res, n_attn=args.n_attn,
                     lr=args.lr, total_steps=args.max_steps, stride=args.stride, q_dropout=args.q_dropout,
-                    min_q=args.min_q, roll_version=v)
+                    min_q=args.min_q, roll_version=v, prior_weight=args.prior_weight)
+    if args.init_ckpt:  # fine-tune: weights (codebooks included) from another run, fresh optimizer and schedule
+        sd = torch.load(args.init_ckpt, map_location='cpu', weights_only=False)['state_dict']
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        if unexpected or any(not k.startswith('prior.') for k in missing):
+            raise SystemExit(f'--init_ckpt does not match this model: missing {missing}, unexpected {unexpected}')
+        print(f'initialized from {args.init_ckpt}' + (f' (new: {len(missing)} prior tensors)' if missing else ''))
     # with a separate validation corpus the main corpus needs no held-out pieces
     tr = RollDataset(args.data, args.frames, args.batch_size, split='all' if args.val_data else 'train',
                      stretch=args.stretch, version=v)
@@ -824,6 +875,9 @@ def main():
                    help="share of training batches that use only the first U[min_q, n_q] codebooks (EnCodec's quantizer dropout)")
     t.add_argument('--min_q', type=int, default=None, help='fewest codebooks under --q_dropout (default n_q / 2)')
     t.add_argument('--dim', type=int, default=128, help='code vector size')
+    t.add_argument('--prior_weight', type=float, default=0.0,
+                   help='CRT-style latent prior: its normalized next-latent MSE times this times the reconstruction loss')
+    t.add_argument('--init_ckpt', default=None, help='start from this codec checkpoint (fine-tune; fresh optimizer)')
     t.add_argument('--d', type=int, default=512, help='encoder/decoder width')
     t.add_argument('--n_res', type=int, default=8)
     t.add_argument('--n_attn', type=int, default=4)

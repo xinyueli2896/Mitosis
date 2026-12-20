@@ -12,7 +12,9 @@
 #           needed). A corpus that is already built is skipped.
 #   train   the codec on every visible GPU (BATCH_SIZE per GPU; 16 x 2
 #           GPUs = Colab's 32), MAX_STEPS (120000); a resubmit resumes
-#           from ckpt/$RUN_NAME/last.ckpt.
+#           from ckpt/$RUN_NAME/last.ckpt. LR (3e-4). PRIOR_WEIGHT (0): CRT-style
+#           latent prior (its share of the objective, relative to the
+#           reconstruction loss); INIT_CKPT: fine-tune from a codec checkpoint.
 #   diag    threshold sweep on maestro_val_midi_r (midi_rvq.py eval), then
 #           codec_diag.py on MAESTRO val + Aria held-out pieces at every
 #           depth in DEPTHS (8 12 16), json in temp/codec_diag/$RUN_NAME, plus
@@ -81,7 +83,8 @@ train)
     python midi_rvq.py train --data "data/$ARIA" --mix_data "data/$POP" --mix_frac "${MIX_FRAC:-0.2}" \
         --val_data "data/$MAE" --stride 4 --n_q 16 --q_dropout 0.5 --roll_version 2 \
         --max_steps "${MAX_STEPS:-120000}" --batch_size "${BATCH_SIZE:-16}" --workers "${WORKERS:-6}" \
-        --run_name "$RUN_NAME" --wandb "${WANDB:-0}"
+        --run_name "$RUN_NAME" --wandb "${WANDB:-0}" --lr "${LR:-3e-4}" --prior_weight "${PRIOR_WEIGHT:-0}" \
+        ${INIT_CKPT:+--init_ckpt "$INIT_CKPT"}
     ;;
 diag)
     C=$(best_ckpt); [[ -n "$C" ]] || { echo "ERROR: no checkpoint in ckpt/$RUN_NAME" >&2; exit 1; }
