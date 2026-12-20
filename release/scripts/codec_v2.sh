@@ -42,7 +42,7 @@
 #   MAESTRO_MIDI_ROOT (duet/data/maestro-v3.0.0-midi), ARIA_FILES (150000),
 #   RUN_NAME (rvq_aria_pop909_r2q16d_s4), MIX_FRAC (0.2), DIAG_PIECES (30)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-STAGE="${1:?usage: codec_v2.sh data|train|diag|ar|ar_check|ar_sample}"
+STAGE="${1:?usage: codec_v2.sh data|train|diag|code_stats|ar|ar_check|ar_sample}"
 
 ARIA="aria_colab_r"; POP="pop909_midi_r"; MAE="maestro_val_midi_r"
 RUN_NAME="${RUN_NAME:-rvq_aria_pop909_r2q16d_s4}"
@@ -122,6 +122,13 @@ ar)
         --mix_data "data/$POP" --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
         --batch_size "${AR_BATCH:-8}" --accumulate "${AR_ACCUM:-1}" --max_steps "${AR_STEPS:-120000}" --workers "${WORKERS:-6}" --wandb "${WANDB:-0}"
     ;;
+code_stats)  # codes' predictability without an AR: per-level unigram entropy, held-out bigram CE, repeat rate
+    # CODECS: checkpoints to compare (default: the v2b codec and the latent-prior fine-tune)
+    CODECS="${CODECS:-ckpt/rvq_r2q16d_1gpu_test/rvq_r2q16d_1gpu_test.step=118000.val_note_f1=0.9141.ckpt ckpt/rvq_v2b_crt05/last.ckpt}"
+    for spec in $ARIA:val $MAE:all; do
+        python code_stats.py --ckpts $CODECS --data "data/${spec%%:*}" --split "${spec##*:}" --pieces "${STAT_PIECES:-200}" --levels "${CODEC_DEPTH:-8}"
+    done
+    ;;
 ar_check)  # one batch of Aria val windows through AR_RUN's last.ckpt: per-codebook CE, q0 entropy, gradients
     python ar_check.py --ckpt "ckpt/$AR_RUN/last.ckpt" --data "data/$ARIA" --split val
     ;;
@@ -145,5 +152,5 @@ ar_sample)
     python midi_ar.py sample "${common[@]}" --out "$OUT/unconditional"
     echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -60
     ;;
-*) echo "unknown stage '$STAGE' (data train diag ar ar_check ar_sample)" >&2; exit 1 ;;
+*) echo "unknown stage '$STAGE' (data train diag code_stats ar ar_check ar_sample)" >&2; exit 1 ;;
 esac
