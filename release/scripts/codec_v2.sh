@@ -230,7 +230,8 @@ ar_eval)  # every run in EVAL_RUNS scored on the same fixed windows, held out fr
 import glob, json, os, sys
 for f in sorted(glob.glob(sys.argv[1] + '/*.json')):
     d = json.load(open(f))
-    print(f"{os.path.basename(f)[:-5]:48s} loss {d['loss']:.4f}  q0 {d['ce_per_codebook'][0]:.3f}  "
+    ce = d['ce_per_codebook']  # runs of different depth: compare 'q0-7', the levels they share
+    print(f"{os.path.basename(f)[:-5]:48s} loss {d['loss']:.4f} ({len(ce)} cb)  q0-7 {sum(ce[:8]) / len(ce[:8]):.4f}  q0 {ce[0]:.3f}  "
           f"({d['windows']} windows, {os.path.basename(d['ckpt'])})")
 PY
     ;;
