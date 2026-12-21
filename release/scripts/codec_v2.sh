@@ -123,6 +123,12 @@ ar)
         --mix_data "data/$POP" --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
         --batch_size "${AR_BATCH:-8}" --accumulate "${AR_ACCUM:-1}" --max_steps "${AR_STEPS:-120000}" --workers "${WORKERS:-6}" --wandb "${WANDB:-0}"
     ;;
+anim)  # animation of one MAESTRO val window through the codec: CODEC_CKPT (default: best of RUN_NAME), PIECE, START
+    C=${CODEC_CKPT:-$(best_ckpt)}; [[ -n "$C" && -f "$C" ]] || { echo "ERROR: no codec checkpoint '$C'" >&2; exit 1; }
+    echo "codec $C"
+    python codec_anim.py --ckpt "$C" --data "data/$MAE" --out "temp/codec_anim/$(basename "$(dirname "$C")")_${ANIM_TAG:-piece${PIECE:-r}}" \
+        ${PIECE:+--piece "$PIECE"} ${START:+--start "$START"} --seconds "${ANIM_SECONDS:-8}"
+    ;;
 code_stats)  # codes' predictability without an AR: per-level unigram entropy, held-out bigram CE, repeat rate
     # CODECS: checkpoints to compare (default: the v2b codec and the latent-prior fine-tune)
     CODECS="${CODECS:-ckpt/rvq_r2q16d_1gpu_test/rvq_r2q16d_1gpu_test.step=118000.val_note_f1=0.9141.ckpt ckpt/rvq_v2b_crt05/last.ckpt}"
@@ -155,5 +161,5 @@ ar_sample)
     python midi_ar.py sample "${common[@]}" --out "$OUT/unconditional"
     echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -60
     ;;
-*) echo "unknown stage '$STAGE' (data train diag code_stats ar ar_check ar_sample)" >&2; exit 1 ;;
+*) echo "unknown stage '$STAGE' (data train diag anim code_stats ar ar_check ar_sample)" >&2; exit 1 ;;
 esac
