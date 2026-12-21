@@ -139,7 +139,9 @@ ar_sample)
         | sed 's/.*val_loss=\([0-9.]*\)\.ckpt$/\1 &/' | sort -g | head -1 | cut -d' ' -f2-)
     [[ -n "$A" ]] || { echo "ERROR: no val_loss checkpoint in ckpt/$AR_RUN" >&2; exit 1; }
     echo "AR $A"; echo "codec $C"
-    J=$(ls "${C%.ckpt}".eval_$MAE.json 2>/dev/null | head -1)
+    # no diag json for this codec (e.g. last.ckpt) -> defaults; `|| true` keeps pipefail from killing the job silently
+    J=$(ls "${C%.ckpt}".eval_$MAE.json 2>/dev/null | head -1 || true)
+    [[ -n "$J" ]] || echo "no ${C%.ckpt}.eval_$MAE.json, using default read-out"
     read TH GAP < <(python -c "import json,sys;d=json.load(open(sys.argv[1])) if sys.argv[1] else {};print(d.get('threshold',0.8),d.get('min_gap',2))" "$J")
     echo "read-out: threshold $TH, min_gap $GAP"
     OUT="temp/ar_samples/$AR_RUN${SAMPLE_TAG:+_$SAMPLE_TAG}"  # SAMPLE_TAG keeps sweeps apart
