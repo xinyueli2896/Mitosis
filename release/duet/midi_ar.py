@@ -499,18 +499,22 @@ def sample(args):
             notes = c.piece(i)
             roll = torch.from_numpy(piece_roll(c, i, 0, P + ctx, getattr(model.codec, 'v', 1)))[None].to(device)
             prompt = model.codec.encode(roll)[:, :P // st, :model.K]
+            prompt = prompt.repeat(args.per_piece, 1, 1)  # per_piece continuations of the same prompt, one batch
             orig = [(int(a['onset_ms']) / 1000, (int(a['onset_ms']) + int(a['dur_ms'])) / 1000, int(a['pitch']),
                      int(a['velocity']), 0) for a in notes
                     if a['program'] != 127 and a['onset_ms'] < n_roll * CODEC_MS]
             write_midi(orig, os.path.join(args.out, f'{n:02d}_piece{i}_orig.mid'))
         half = torch.bfloat16 if device == 'cuda' and torch.cuda.is_bf16_supported() else torch.float16
         with torch.autocast(device, dtype=half, enabled=device == 'cuda'):
-            codes = model.generate(n_roll // st, prompt, temperature=args.temperature, top_k=args.top_k)
-        est = midi_rvq.decode_piece(model.codec, codes[0].cpu().numpy(), device, threshold=args.threshold,
-                                    min_gap=args.min_gap, frame_threshold=args.frame_threshold)
-        stem = os.path.join(args.out, f'{n:02d}' + (f'_piece{i}_cont{args.prompt_seconds:g}s' if P else '_uncond'))
-        write_midi([(t0, t1, p, v, 0) for t0, t1, p, v in est], stem + '.mid')
-        print(f'{stem}.mid: {len(est)} notes', flush=True)
+            codes = model.generate(n_roll // st, prompt, batch=args.per_piece, temperature=args.temperature,
+                                   top_k=args.top_k)
+        for j in range(len(codes)):
+            est = midi_rvq.decode_piece(model.codec, codes[j].cpu().numpy(), device, threshold=args.threshold,
+                                        min_gap=args.min_gap, frame_threshold=args.frame_threshold)
+            stem = os.path.join(args.out, f'{n:02d}' + (f'_piece{i}_cont{args.prompt_seconds:g}s' if P else '_uncond')
+                                + (f'_v{j}' if len(codes) > 1 else ''))
+            write_midi([(t0, t1, p, v, 0) for t0, t1, p, v in est], stem + '.mid')
+            print(f'{stem}.mid: {len(est)} notes', flush=True)
 
 
 def main():
@@ -552,6 +556,7 @@ def main():
     s.add_argument('--data', default=None, help='corpus for prompts (with --prompt_seconds)')
     s.add_argument('--out', required=True)
     s.add_argument('--n', type=int, default=8)
+    s.add_argument('--per_piece', type=int, default=1, help='samples per prompt piece (unconditional: per index)')
     s.add_argument('--seconds', type=float, default=30.0, help='length of each sample, prompt included')
     s.add_argument('--prompt_seconds', type=float, default=0.0, help='0: unconditional')
     s.add_argument('--split', choices=['all', 'train', 'val', 'test'], default='all',

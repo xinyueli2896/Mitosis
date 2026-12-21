@@ -31,7 +31,8 @@
 #   ar_sample  MIDI samples of AR_RUN's lowest-val_loss checkpoint into
 #           temp/ar_samples/$AR_RUN: continuations (AR_PROMPT s of prompt,
 #           AR_SECONDS in all) of MAESTRO val, Aria val and POP909 val
-#           pieces, plus unconditional ones; N_SAMPLES each. TEMP (1.0) TOP_K (250);
+#           pieces, plus unconditional ones; N_SAMPLES pieces each, PER_PIECE (1)
+#           samples per piece. TEMP (1.0) TOP_K (250);
 #           SAMPLE_TAG appends _<tag> to the folder.
 #
 # Train the codec on ONE GPU at BATCH_SIZE=32: the 2-GPU DDP run learned far
@@ -142,7 +143,7 @@ ar_sample)
     read TH GAP < <(python -c "import json,sys;d=json.load(open(sys.argv[1])) if sys.argv[1] else {};print(d.get('threshold',0.8),d.get('min_gap',2))" "$J")
     echo "read-out: threshold $TH, min_gap $GAP"
     OUT="temp/ar_samples/$AR_RUN${SAMPLE_TAG:+_$SAMPLE_TAG}"  # SAMPLE_TAG keeps sweeps apart
-    common=(--ckpt "$A" --codec "$C" --n "${N_SAMPLES:-8}" --seconds "${AR_SECONDS:-30}" --temperature "${TEMP:-1.0}"
+    common=(--ckpt "$A" --codec "$C" --n "${N_SAMPLES:-8}" --per_piece "${PER_PIECE:-1}" --seconds "${AR_SECONDS:-30}" --temperature "${TEMP:-1.0}"
             --top_k "${TOP_K:-250}" --threshold "$TH" --min_gap "$GAP")
     # $MAE is held out whole; $ARIA's val pieces were never trained on; $POP was mixed in whole
     for c in $MAE:all $ARIA:val $POP:val; do
