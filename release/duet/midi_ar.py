@@ -498,6 +498,11 @@ def sample(args):
         ids = range(args.n)
     ctx = model.hparams.context
     for n, i in enumerate(ids):
+        stems = [os.path.join(args.out, f'{n:02d}' + (f'_piece{i}_cont{args.prompt_seconds:g}s' if P else '_uncond')
+                              + (f'_v{j}' if args.per_piece > 1 else '')) for j in range(args.per_piece)]
+        if all(os.path.isfile(s + '.mid') for s in stems):  # done in an earlier (preempted) slice
+            print(f'{stems[0]}.mid: exists, skipped', flush=True)
+            continue
         prompt = None
         if P:
             notes = c.piece(i)
@@ -515,9 +520,9 @@ def sample(args):
         for j in range(len(codes)):
             est = midi_rvq.decode_piece(model.codec, codes[j].cpu().numpy(), device, threshold=args.threshold,
                                         min_gap=args.min_gap, frame_threshold=args.frame_threshold)
-            stem = os.path.join(args.out, f'{n:02d}' + (f'_piece{i}_cont{args.prompt_seconds:g}s' if P else '_uncond')
-                                + (f'_v{j}' if len(codes) > 1 else ''))
-            write_midi([(t0, t1, p, v, 0) for t0, t1, p, v in est], stem + '.mid')
+            stem = stems[j]
+            write_midi([(t0, t1, p, v, 0) for t0, t1, p, v in est], stem + '.tmp.mid')
+            os.replace(stem + '.tmp.mid', stem + '.mid')  # a slice killed mid-write leaves no half file
             print(f'{stem}.mid: {len(est)} notes', flush=True)
 
 
