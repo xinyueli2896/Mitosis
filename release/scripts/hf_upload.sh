@@ -26,7 +26,7 @@ tmp = tempfile.mkdtemp()
 def upload_file(local, remote):
     if slim == '1' and local.endswith('.ckpt'):
         ck = torch.load(local, map_location='cpu', weights_only=False)
-        keep = {k: ck[k] for k in ('state_dict', 'hyper_parameters', 'epoch', 'global_step') if k in ck}
+        keep = {k: ck[k] for k in ('state_dict', 'hyper_parameters', 'epoch', 'global_step', 'pytorch-lightning_version') if k in ck}  # load_from_checkpoint needs the version
         local2 = os.path.join(tmp, os.path.basename(local)); torch.save(keep, local2)
         print(f'[slim] {remote}: {os.path.getsize(local)/1e9:.2f} GB -> {os.path.getsize(local2)/1e9:.2f} GB')
         local = local2
