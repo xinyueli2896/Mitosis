@@ -309,23 +309,31 @@ def piece_roll(corpus, i, start_ms, n_frames, version=1, stretch=1.0, shift=0, k
 
 
 class MixedRollDataset(IterableDataset):
-    """Batches from a main corpus with a fixed share of windows from a second one.
+    """Batches from a main corpus with a fixed share of windows from one or more others.
 
     Pieces are drawn uniformly within each corpus, so a small corpus mixed
     in by concatenation would almost never be seen (MAESTRO train is ~960
-    of ~372k pieces next to Aria). Here each window comes from the mixed
-    corpus with probability `frac`, whatever the corpus sizes.
+    of ~372k pieces next to Aria). Here each window comes from mixed corpus
+    j with probability frac[j], whatever the corpus sizes; the rest from main.
+    `mix` and `frac` are one corpus and one share, or equal-length lists.
     """
 
     def __init__(self, main, mix, frac, seed=None):
-        self.main, self.mix, self.frac, self.seed = main, mix, frac, seed
-        self.B = main.B
+        self.mix = list(mix) if isinstance(mix, (list, tuple)) else [mix]
+        self.frac = np.asarray(frac if isinstance(frac, (list, tuple)) else [frac], dtype=np.float64)
+        if len(self.mix) != len(self.frac) or self.frac.min() < 0 or self.frac.sum() >= 1:
+            raise ValueError(f'{len(self.mix)} mixed corpora need as many shares, each >= 0 and summing below 1')
+        self.main, self.seed, self.B = main, seed, main.B
+        self.edges = np.cumsum(self.frac)
 
     def __iter__(self):
         rng = np.random.default_rng(self.seed)
         while True:
-            rolls = [self.mix.window(rng.choice(self.mix.valid), rng) if rng.random() < self.frac
-                     else self.main.window(rng.choice(self.main.valid), rng) for _ in range(self.B)]
+            rolls = []
+            for _ in range(self.B):
+                j = int(np.searchsorted(self.edges, rng.random(), side='right'))
+                ds = self.mix[j] if j < len(self.mix) else self.main
+                rolls.append(ds.window(rng.choice(ds.valid), rng))
             yield torch.from_numpy(np.stack(rolls))
 
 

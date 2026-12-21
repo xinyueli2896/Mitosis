@@ -28,6 +28,16 @@
 #           AR_BATCH (8) AR_ACCUM (1) AR_STEPS (120000). On a 40 GB A100 size 2
 #           needs AR_BATCH=4 AR_ACCUM=2 (batch 8 OOMs). One GPU (as on Colab); resubmit or
 #           REQUEUE=1 resumes from ckpt/$AR_RUN/last.ckpt.
+#   data_big  (CPU) the larger AR corpora: $ARIA_FULL (all of Aria deduped, so its
+#           first pieces are exactly aria_colab_r and aria_colab_r's val pieces stay
+#           held out), $POPX (POP909 + Pop1K7 at POP1K7_DIR; the annotated release's
+#           src_00* folders, its test folder held out; the rendered chord track is
+#           dropped, and the melody track too when it duplicates the piano track) and
+#           $MAET (MAESTRO v3 train). Train the AR on them with
+#           AR_DATA=$ARIA_FULL AR_MIX=$POPX+$MAET AR_MIX_FRAC=0.15+0.1.
+#   ar_eval  CE of the best checkpoint of each run in EVAL_RUNS on the same fixed
+#           windows (aria_colab_r val, MAESTRO val; held out from every run), json
+#           in temp/ar_eval/. EVAL_BATCHES (100) x 4 windows of 60 s.
 #   ar_sample  MIDI samples of AR_RUN's lowest-val_loss checkpoint into
 #           temp/ar_samples/$AR_RUN: continuations (AR_PROMPT s of prompt,
 #           AR_SECONDS in all) of MAESTRO val, Aria val and POP909 val
@@ -43,9 +53,10 @@
 #   MAESTRO_MIDI_ROOT (duet/data/maestro-v3.0.0-midi), ARIA_FILES (150000),
 #   RUN_NAME (rvq_aria_pop909_r2q16d_s4), MIX_FRAC (0.2), DIAG_PIECES (30)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-STAGE="${1:?usage: codec_v2.sh data|train|diag|code_stats|ar|ar_check|ar_sample}"
+STAGE="${1:?usage: codec_v2.sh data|data_big|train|diag|code_stats|ar|ar_check|ar_eval|ar_sample}"
 
 ARIA="aria_colab_r"; POP="pop909_midi_r"; MAE="maestro_val_midi_r"
+ARIA_FULL="aria_full_r"; POPX="pop909_pop1k7_r"; MAET="maestro_train_r"   # data_big
 RUN_NAME="${RUN_NAME:-rvq_aria_pop909_r2q16d_s4}"
 CODEC_RUN="${CODEC_RUN:-rvq_r2q16d_1gpu_test}"   # the 1-GPU v2b codec (MAESTRO F1 .928 at 12 codebooks)
 AR_RUN="${AR_RUN:-ar_v2b_q12_cp2}"
@@ -77,6 +88,69 @@ data)
     for c in $ARIA $POP $MAE; do
         python -c "import json;d=json.load(open('data/$c.json'));print('$c:',d['pieces'],'pieces',d['hours'],'h')"
     done
+    ;;
+data_big)
+    JOBS="${SLURM_CPUS_PER_TASK:-8}"
+    if [[ ! -f "data/$ARIA_FULL.keydur.bin" ]]; then
+        ARIA_DIR="${ARIA_DIR:-/nfs-stor/xinyue.li/data/aria-midi/deduped}"
+        need "$ARIA_DIR" "unpack Aria deduped there (scripts/aria.sh download) or set ARIA_DIR"
+        python preprocess_time_grid.py prep --name "$ARIA_FULL" --midi_dir "$ARIA_DIR" --jobs "$JOBS"
+    fi
+    if [[ ! -f "data/$POPX.keydur.bin" ]]; then
+        POP909_DIR="${POP909_DIR:-/nfs-stor/xinyue.li/data/POP909-Dataset/POP909}"
+        POP1K7_DIR="${POP1K7_DIR:-/home/xinyue.li/pop1k7}"
+        need "$POP909_DIR" "clone https://github.com/music-x-lab/POP909-Dataset or set POP909_DIR"
+        need "$POP1K7_DIR" "set POP1K7_DIR to the Pop1K7 folder"
+        # the annotated release: src_001..src_004 (test/ stays held out); otherwise the whole folder
+        P17=$(compgen -G "$POP1K7_DIR/src_*" | sort | tr '\n' ' ' || true); P17=${P17:-$POP1K7_DIR}
+        echo "Pop1K7 folders: $P17"
+        # track names, and whether a melody track repeats notes of another track (then it would count twice)
+        DROP=$(python - $P17 <<'PY'
+import glob, os, sys, collections
+import numpy as np, pretty_midi
+files = sorted(f for d in sys.argv[1:] for f in glob.glob(os.path.join(d, '**', '*.mid*'), recursive=True))
+print(f'{len(files)} Pop1K7 files', file=sys.stderr)
+names, dup = collections.Counter(), []
+for f in files[:: max(1, len(files) // 40)][:40]:
+    try:
+        m = pretty_midi.PrettyMIDI(f)
+    except Exception:
+        continue
+    tr = {i.name.strip().lower(): i for i in m.instruments}
+    names.update(list(tr))
+    if 'melody' in tr and len(tr['melody'].notes):
+        other = {(n.pitch, round(n.start * 50)) for k, i in tr.items() if k != 'melody' for n in i.notes}
+        dup.append(np.mean([(n.pitch, round(n.start * 50)) in other for n in tr['melody'].notes]))
+print('track names (files with each):', dict(names), file=sys.stderr)
+drop = ['chord'] if 'chord' in names else []
+if dup:
+    print(f'melody notes also in another track: {np.mean(dup):.0%} (mean over {len(dup)} files)', file=sys.stderr)
+    if np.mean(dup) > 0.5:
+        drop.append('melody')
+print(' '.join(drop))
+PY
+)
+        echo "dropping tracks: ${DROP:-none}"
+        python preprocess_time_grid.py prep --name "$POPX" --midi_dir "$POP909_DIR" $P17 --exclude_dir versions test \
+            ${DROP:+--drop_tracks $DROP} --jobs "$JOBS"
+    fi
+    if [[ ! -f "data/$MAET.keydur.bin" ]]; then
+        M="${MAESTRO_MIDI_ROOT:-$DUET/data/maestro-v3.0.0-midi}"
+        [[ -f "$M/maestro-v3.0.0.csv" ]] || MAESTRO_MIDI_ROOT="$M" bash "$ROOT/scripts/maestro.sh" download_midi
+        python preprocess_time_grid.py prep --name "$MAET" --maestro_root "$M" --maestro_split train --jobs "$JOBS"
+    fi
+    for c in $ARIA_FULL $POPX $MAET; do
+        python -c "import json;d=json.load(open('data/$c.json'));print('$c:',d['pieces'],'pieces',d['hours'],'h',d.get('files_per_source',''))"
+    done
+    # aria_colab_r must be the head of $ARIA_FULL, or its val pieces would leak into the new AR's training split
+    python - "data/$ARIA" "data/$ARIA_FULL" <<'PY'
+import sys, numpy as np
+a, b = (np.load(p + '.pieces.npz') for p in sys.argv[1:])
+n = len(a['count'])
+ok = len(b['count']) >= n and all((a[k] == b[k][:n]).all() for k in ('count', 'length_ms'))
+print(f'{sys.argv[1]} ({n} pieces) is the head of {sys.argv[2]} ({len(b["count"])}):', 'yes' if ok else 'NO')
+sys.exit(0 if ok else 1)
+PY
     ;;
 train)
     for c in $ARIA $POP $MAE; do need "data/$c.keydur.bin" "run codec_v2.sh data first"; done
@@ -111,7 +185,9 @@ print('  ' + '  '.join(f"{q} {v['used']:.2f}/{v['perplexity']:.0f}" for q, v in 
 PY
     ;;
 ar)
-    for c in $ARIA $POP; do need "data/$c.keydur.bin" "run codec_v2.sh data first"; done
+    AR_DATA="${AR_DATA:-$ARIA}"; AR_MIX="${AR_MIX:-$POP}"; AR_MIX_FRAC="${AR_MIX_FRAC:-${MIX_FRAC:-0.2}}"
+    AR_MIX=${AR_MIX//+/ }; AR_MIX_FRAC=${AR_MIX_FRAC//+/ }   # '+' separates corpora (sbatch --export splits on commas)
+    for c in $AR_DATA $AR_MIX; do need "data/$c.keydur.bin" "run codec_v2.sh data (or data_big) first"; done
     mkdir -p "ckpt/$AR_RUN"; pin="ckpt/$AR_RUN/codec.txt"
     if [[ -f "$pin" ]]; then C=$(cat "$pin"); else C=${CODEC_CKPT:-$(best_ckpt "$CODEC_RUN")}; echo "$C" > "$pin"; fi
     [[ -f "$C" ]] || { echo "ERROR: codec '$C' (pinned in $pin) not found" >&2; exit 1; }
@@ -119,8 +195,8 @@ ar)
     nvidia-smi --query-gpu=index,name,memory.used --format=csv
     export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
     python midi_ar.py train --run_name "$AR_RUN" --codec "$C" --arch "${AR_ARCH:-cp}" --size "${AR_SIZE:-2}" \
-        --lr "${AR_LR:-3e-4}" --dropout "${AR_DROPOUT:-0}" --codec_depth "${CODEC_DEPTH:-12}" --data "data/$ARIA" \
-        --mix_data "data/$POP" --mix_frac "${MIX_FRAC:-0.2}" --frames "${AR_FRAMES:-3000}" \
+        --lr "${AR_LR:-3e-4}" --dropout "${AR_DROPOUT:-0}" --codec_depth "${CODEC_DEPTH:-12}" --data "data/$AR_DATA" \
+        --mix_data $(printf 'data/%s ' $AR_MIX) --mix_frac $AR_MIX_FRAC --frames "${AR_FRAMES:-3000}" \
         --batch_size "${AR_BATCH:-8}" --accumulate "${AR_ACCUM:-1}" --max_steps "${AR_STEPS:-120000}" --workers "${WORKERS:-6}" --wandb "${WANDB:-0}"
     ;;
 anim)  # animation of one MAESTRO val window through the codec: CODEC_CKPT (default: best of RUN_NAME), PIECE, START
@@ -138,6 +214,25 @@ code_stats)  # codes' predictability without an AR: per-level unigram entropy, h
     ;;
 ar_check)  # one batch of Aria val windows through AR_RUN's last.ckpt: per-codebook CE, q0 entropy, gradients
     python ar_check.py --ckpt "ckpt/$AR_RUN/last.ckpt" --data "data/$ARIA" --split val
+    ;;
+ar_eval)  # every run in EVAL_RUNS scored on the same fixed windows, held out from all of them
+    OUT="temp/ar_eval"; mkdir -p "$OUT"
+    for run in ${EVAL_RUNS:-ar_v2b_q8_rq2 ar_crt05_q8_rq2}; do
+        A=$(ls "ckpt/$run"/*val_loss=*.ckpt 2>/dev/null \
+            | sed 's/.*val_loss=\([0-9.]*\)\.ckpt$/\1 &/' | sort -g | head -1 | cut -d' ' -f2- || true)
+        [[ -n "$A" ]] || { echo "skip $run: no val_loss checkpoint"; continue; }
+        for spec in $ARIA:val $MAE:all; do
+            python midi_ar.py eval --ckpt "$A" --codec "$(cat "ckpt/$run/codec.txt")" --data "data/${spec%%:*}" \
+                --split "${spec##*:}" --batches "${EVAL_BATCHES:-100}" --out "$OUT/${run}_${spec%%:*}.json"
+        done
+    done
+    python - "$OUT" <<'PY'
+import glob, json, os, sys
+for f in sorted(glob.glob(sys.argv[1] + '/*.json')):
+    d = json.load(open(f))
+    print(f"{os.path.basename(f)[:-5]:48s} loss {d['loss']:.4f}  q0 {d['ce_per_codebook'][0]:.3f}  "
+          f"({d['windows']} windows, {os.path.basename(d['ckpt'])})")
+PY
     ;;
 ar_sample)
     C=$(cat "ckpt/$AR_RUN/codec.txt")
@@ -161,5 +256,5 @@ ar_sample)
     python midi_ar.py sample "${common[@]}" --out "$OUT/unconditional"
     echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -60
     ;;
-*) echo "unknown stage '$STAGE' (data train diag anim code_stats ar ar_check ar_sample)" >&2; exit 1 ;;
+*) echo "unknown stage '$STAGE' (data data_big train diag anim code_stats ar ar_check ar_eval ar_sample)" >&2; exit 1 ;;
 esac

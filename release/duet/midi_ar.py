@@ -17,6 +17,7 @@ export is needed and stretch / pitch shift augmentation still applies.
 
   python midi_ar.py train  --codec <codec.ckpt> --data data/<corpus> [--mix_data ...] [--val_data ...]
   python midi_ar.py sample --ckpt <ar.ckpt> --data data/maestro_val_midi --out temp/ar_samples
+  python midi_ar.py eval   --ckpt <ar.ckpt> --data data/aria_colab_r --split val --out <json>
 """
 import argparse
 import datetime
@@ -401,7 +402,10 @@ class MidiCP(L.LightningModule):
 
 def train(args):
     n_gpus = max(torch.cuda.device_count(), 1)
-    mix = (f'+{os.path.basename(args.mix_data)}{args.mix_frac:g}' if args.mix_data and args.mix_frac > 0 else '')
+    if len(args.mix_data) != len(args.mix_frac):
+        raise SystemExit(f'--mix_data has {len(args.mix_data)} corpora but --mix_frac {len(args.mix_frac)} shares')
+    mixes = [(d, f) for d, f in zip(args.mix_data, args.mix_frac) if f > 0]
+    mix = ''.join(f'+{os.path.basename(d)}{f:g}' for d, f in mixes)
     hp = torch.load(args.codec, map_location='cpu', weights_only=False)['hyper_parameters']
     st, cv = hp.get('stride', 1), hp.get('roll_version', 1)
     if args.codec_depth and (args.codec_depth > hp['n_q'] or (args.codec_depth < hp['n_q'] and not hp.get('q_dropout'))):
@@ -428,11 +432,11 @@ def train(args):
     win = args.frames + 2 * args.context
     tr = RollDataset(args.data, win, args.batch_size, split='all' if args.val_data else 'train', stretch=args.stretch,
                      version=cv)
-    if args.mix_data and args.mix_frac > 0:
-        tr = MixedRollDataset(tr, RollDataset(args.mix_data, win, args.batch_size, split='all', stretch=args.stretch,
-                                              version=cv),
-                              args.mix_frac)
-        print(f'training windows: {1 - args.mix_frac:.0%} {args.data}, {args.mix_frac:.0%} {args.mix_data}')
+    if mixes:
+        tr = MixedRollDataset(tr, [RollDataset(d, win, args.batch_size, split='all', stretch=args.stretch, version=cv)
+                                   for d, _ in mixes], [f for _, f in mixes])
+        print(f'training windows: {1 - sum(f for _, f in mixes):.0%} {args.data}, '
+              + ', '.join(f'{f:.0%} {d}' for d, f in mixes))
     va = (RollDataset(args.val_data, win, args.batch_size, split='all', seed=0, version=cv) if args.val_data
           else RollDataset(args.data, win, args.batch_size, split='val', seed=0, version=cv))
     ckpt = L.callbacks.ModelCheckpoint(monitor='val_loss', mode='min', save_top_k=3, save_last=True,
@@ -517,6 +521,37 @@ def sample(args):
             print(f'{stem}.mid: {len(est)} notes', flush=True)
 
 
+@torch.no_grad()
+def evaluate(args):
+    """Mean CE (and per codebook) of a checkpoint on fixed windows of one corpus split.
+
+    The windows depend only on the corpus, split, --frames, --batches and --seed, not on the model, so two
+    checkpoints (e.g. trained on different corpora) are scored on the very same windows. No augmentation.
+    """
+    import json
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    over = {'codec_ckpt': args.codec} if args.codec else {}
+    hp = torch.load(args.ckpt, map_location='cpu', weights_only=False)['hyper_parameters']
+    cls = MidiCP if 'size' in hp else MidiAR
+    model = cls.load_from_checkpoint(args.ckpt, map_location='cpu', weights_only=False, **over).to(device).eval()
+    win = args.frames + 2 * model.hparams.context
+    ds = RollDataset(args.data, win, args.batch_size, split=args.split, seed=args.seed,
+                     version=getattr(model.codec, 'v', 1))
+    half = torch.bfloat16 if device == 'cuda' and torch.cuda.is_bf16_supported() else torch.float16
+    tot, per, n = 0.0, 0.0, 0
+    for b, roll in zip(range(args.batches), ds):
+        with torch.autocast(device, dtype=half, enabled=device == 'cuda'):
+            loss, per_k = model.losses(roll.to(device))
+        tot, per, n = tot + loss.item(), per + per_k.float().cpu().numpy(), n + 1
+    res = dict(ckpt=args.ckpt, data=args.data, split=args.split, frames=args.frames, windows=n * args.batch_size,
+               loss=tot / n, ce_per_codebook=[round(float(v), 4) for v in per / n])
+    print(json.dumps(res), flush=True)
+    if args.out:
+        os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)
+        with open(args.out, 'w') as f:
+            json.dump(res, f, indent=1)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='stage', required=True)
@@ -525,8 +560,8 @@ def main():
     t.add_argument('--codec_depth', type=int, default=None,
                    help='model only the first N codebooks (needs a codec trained with --q_dropout)')
     t.add_argument('--data', required=True, help='note corpus prefix, e.g. data/aria_dedup')
-    t.add_argument('--mix_data', default=None, help='a second corpus mixed in at --mix_frac, e.g. data/maestro_train_midi')
-    t.add_argument('--mix_frac', type=float, default=0.15)
+    t.add_argument('--mix_data', nargs='*', default=[], help='corpora mixed in at --mix_frac each, e.g. data/pop_r data/maestro_train_r')
+    t.add_argument('--mix_frac', type=float, nargs='*', default=[], help='share of training windows per --mix_data corpus')
     t.add_argument('--val_data', default=None, help='e.g. data/maestro_val_midi')
     t.add_argument('--arch', choices=['musicgen', 'cp', 'rq'], default='musicgen',
                    help='musicgen: delay pattern, one transformer; cp: cp_transformer.py layout (global + local); '
@@ -567,11 +602,21 @@ def main():
     s.add_argument('--threshold', type=float, default=0.8)
     s.add_argument('--min_gap', type=int, default=2)
     s.add_argument('--frame_threshold', type=float, default=0.5)
+    e = sub.add_parser('eval', help='CE of a checkpoint on fixed windows of a corpus split (same windows for every model)')
+    e.add_argument('--ckpt', required=True)
+    e.add_argument('--codec', default=None, help='as for sample')
+    e.add_argument('--data', required=True)
+    e.add_argument('--split', choices=['all', 'train', 'val', 'test'], default='val')
+    e.add_argument('--frames', type=int, default=3000, help='roll frames per window (3000 = 60 s, as in training)')
+    e.add_argument('--batch_size', type=int, default=4)
+    e.add_argument('--batches', type=int, default=100)
+    e.add_argument('--seed', type=int, default=0)
+    e.add_argument('--out', default=None, help='json path')
     args = ap.parse_args()
     if args.stage == 'sample' and args.prompt_seconds and not args.data:
         ap.error('--prompt_seconds needs --data')
     torch.manual_seed(getattr(args, 'seed', 0))
-    {'train': train, 'sample': sample}[args.stage](args)
+    {'train': train, 'sample': sample, 'eval': evaluate}[args.stage](args)
 
 
 if __name__ == '__main__':
