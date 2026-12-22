@@ -43,7 +43,9 @@
 #           AR_SECONDS in all) of MAESTRO val, Aria val and POP909 val
 #           pieces, plus unconditional ones; N_SAMPLES pieces each, PER_PIECE (1)
 #           samples per piece. TEMP (1.0) TOP_K (250);
-#           SAMPLE_TAG appends _<tag> to the folder.
+#           SAMPLE_TAG appends _<tag> to the folder. DECODE_DEPTH=N also writes each sample
+#           decoded from its first N codebooks (<stem>_qN.mid); FINE_TEMP samples codebooks
+#           >= FINE_FROM (8) at their own temperature. Codes are kept as <stem>.codes.npy.
 #
 # Train the codec on ONE GPU at BATCH_SIZE=32: the 2-GPU DDP run learned far
 # slower (val_note_f1 0.48 vs 0.62 at 10k steps) for reasons not found yet.
@@ -249,7 +251,8 @@ ar_sample)
     echo "read-out: threshold $TH, min_gap $GAP"
     OUT="temp/ar_samples/$AR_RUN${SAMPLE_TAG:+_$SAMPLE_TAG}"  # SAMPLE_TAG keeps sweeps apart
     common=(--ckpt "$A" --codec "$C" --n "${N_SAMPLES:-8}" --per_piece "${PER_PIECE:-1}" --seconds "${AR_SECONDS:-30}" --temperature "${TEMP:-1.0}"
-            --top_k "${TOP_K:-250}" --threshold "$TH" --min_gap "$GAP")
+            --top_k "${TOP_K:-250}" --threshold "$TH" --min_gap "$GAP" --decode_depth "${DECODE_DEPTH:-0}"
+            ${FINE_TEMP:+--fine_temperature "$FINE_TEMP" --fine_from "${FINE_FROM:-8}"})
     # $MAE is held out whole; $ARIA's val pieces were never trained on; $POP was mixed in whole
     for c in $MAE:all $ARIA:val $POP:val; do
         python midi_ar.py sample "${common[@]}" --data "data/${c%%:*}" --split "${c##*:}" \

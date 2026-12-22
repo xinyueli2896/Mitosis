@@ -388,7 +388,8 @@ class MidiCP(L.LightningModule):
         B, codes, past, x = g.shape[0], [], _kv_cache(), g[:, None]
         for k in range(self.K):
             o, past = _cached(self.local_decoder, x, None, past)
-            logits = self.final_decoder(o[:, -1])[:, k * self.V:(k + 1) * self.V].float() / max(temperature, 1e-5)
+            tk = temperature[k] if isinstance(temperature, (list, tuple)) else temperature  # per-codebook allowed
+            logits = self.final_decoder(o[:, -1])[:, k * self.V:(k + 1) * self.V].float() / max(tk, 1e-5)
             if top_k:
                 kth = logits.topk(min(top_k, self.V), -1).values[..., -1:]
                 logits = logits.masked_fill(logits < kth, -float('inf'))
@@ -497,6 +498,12 @@ def sample(args):
     else:
         ids = range(args.n)
     ctx = model.hparams.context
+    temps = args.temperature
+    if args.fine_temperature is not None:  # codebooks >= fine_from sampled at their own temperature
+        if not isinstance(model, MidiCP):
+            raise SystemExit('--fine_temperature needs a cp/rq checkpoint')
+        temps = [args.temperature if k < args.fine_from else args.fine_temperature for k in range(model.K)]
+        print('per-codebook temperature', temps, flush=True)
     for n, i in enumerate(ids):
         stems = [os.path.join(args.out, f'{n:02d}' + (f'_piece{i}_cont{args.prompt_seconds:g}s' if P else '_uncond')
                               + (f'_v{j}' if args.per_piece > 1 else '')) for j in range(args.per_piece)]
@@ -515,12 +522,19 @@ def sample(args):
             write_midi(orig, os.path.join(args.out, f'{n:02d}_piece{i}_orig.mid'))
         half = torch.bfloat16 if device == 'cuda' and torch.cuda.is_bf16_supported() else torch.float16
         with torch.autocast(device, dtype=half, enabled=device == 'cuda'):
-            codes = model.generate(n_roll // st, prompt, batch=args.per_piece, temperature=args.temperature,
+            codes = model.generate(n_roll // st, prompt, batch=args.per_piece, temperature=temps,
                                    top_k=args.top_k)
         for j in range(len(codes)):
             est = midi_rvq.decode_piece(model.codec, codes[j].cpu().numpy(), device, threshold=args.threshold,
                                         min_gap=args.min_gap, frame_threshold=args.frame_threshold)
             stem = stems[j]
+            np.save(stem + '.codes.npy', codes[j].cpu().numpy().astype(np.int16))
+            if args.decode_depth and args.decode_depth < codes.shape[-1]:  # the same sample from its coarse levels only
+                est_d = midi_rvq.decode_piece(model.codec, codes[j, :, :args.decode_depth].cpu().numpy(), device,
+                                              threshold=args.threshold, min_gap=args.min_gap,
+                                              frame_threshold=args.frame_threshold)
+                write_midi([(t0, t1, p, v, 0) for t0, t1, p, v in est_d], stem + f'_q{args.decode_depth}.mid')
+                print(f'{stem}_q{args.decode_depth}.mid: {len(est_d)} notes', flush=True)
             write_midi([(t0, t1, p, v, 0) for t0, t1, p, v in est], stem + '.tmp.mid')
             os.replace(stem + '.tmp.mid', stem + '.mid')  # a slice killed mid-write leaves no half file
             print(f'{stem}.mid: {len(est)} notes', flush=True)
@@ -602,6 +616,9 @@ def main():
     s.add_argument('--split', choices=['all', 'train', 'val', 'test'], default='all',
                    help='which pieces of --data give prompts (val: the pieces training held out, i %% 10 == 1)')
     s.add_argument('--temperature', type=float, default=1.0)
+    s.add_argument('--fine_temperature', type=float, default=None, help='temperature of codebooks >= --fine_from (cp/rq)')
+    s.add_argument('--fine_from', type=int, default=8)
+    s.add_argument('--decode_depth', type=int, default=0, help='also write <stem>_q<N>.mid decoded from the first N codebooks')
     s.add_argument('--top_k', type=int, default=250)
     s.add_argument('--seed', type=int, default=0)
     s.add_argument('--threshold', type=float, default=0.8)
