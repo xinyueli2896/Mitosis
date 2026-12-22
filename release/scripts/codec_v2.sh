@@ -217,13 +217,14 @@ ar_check)  # one batch of Aria val windows through AR_RUN's last.ckpt: per-codeb
     ;;
 ar_eval)  # every run in EVAL_RUNS scored on the same fixed windows, held out from all of them
     OUT="temp/ar_eval"; mkdir -p "$OUT"
+    EVAL_SETS=${EVAL_SETS:-}; EVAL_SETS=${EVAL_SETS//+/ }; EVAL_RUNS=${EVAL_RUNS:-}; EVAL_RUNS=${EVAL_RUNS//+/ }
     for run in ${EVAL_RUNS:-ar_v2b_q8_rq2 ar_crt05_q8_rq2}; do
         A=$(ls "ckpt/$run"/*val_loss=*.ckpt 2>/dev/null \
             | sed 's/.*val_loss=\([0-9.]*\)\.ckpt$/\1 &/' | sort -g | head -1 | cut -d' ' -f2- || true)
         [[ -n "$A" ]] || { echo "skip $run: no val_loss checkpoint"; continue; }
-        for spec in $ARIA:val $MAE:all; do
+        for spec in ${EVAL_SETS:-$ARIA:val $MAE:all}; do   # EVAL_SETS: corpus:split pairs, '+'-separated
             python midi_ar.py eval --ckpt "$A" --codec "$(cat "ckpt/$run/codec.txt")" --data "data/${spec%%:*}" \
-                --split "${spec##*:}" --batches "${EVAL_BATCHES:-100}" --out "$OUT/${run}_${spec%%:*}.json"
+                --split "${spec##*:}" --batches "${EVAL_BATCHES:-100}" --out "$OUT/${run}_${spec%%:*}${EVAL_SETS:+_${spec##*:}}.json"
         done
     done
     python - "$OUT" <<'PY'
