@@ -540,8 +540,8 @@ def evaluate(args):
     cls = MidiCP if 'size' in hp else MidiAR
     model = cls.load_from_checkpoint(args.ckpt, map_location='cpu', weights_only=False, **over).to(device).eval()
     win = args.frames + 2 * model.hparams.context
-    ds = RollDataset(args.data, win, args.batch_size, split=args.split, seed=args.seed,
-                     version=getattr(model.codec, 'v', 1))
+    ds = RollDataset(args.data, win, args.batch_size, split=args.split, seed=args.seed, stretch=0.0, max_shift=0,
+                     version=getattr(model.codec, 'v', 1))  # no augmentation, also on the train split
     half = torch.bfloat16 if device == 'cuda' and torch.cuda.is_bf16_supported() else torch.float16
     tot, per, n = 0.0, 0.0, 0
     for b, roll in zip(range(args.batches), ds):
