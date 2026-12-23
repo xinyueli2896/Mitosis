@@ -164,13 +164,13 @@ train)
         ${INIT_CKPT:+--init_ckpt "$INIT_CKPT"}
     ;;
 diag)
-    C=$(best_ckpt); [[ -n "$C" ]] || { echo "ERROR: no checkpoint in ckpt/$RUN_NAME" >&2; exit 1; }
-    echo "codec $C"
+    C=${CODEC_CKPT:-$(best_ckpt)}; [[ -n "$C" ]] || { echo "ERROR: no checkpoint in ckpt/$RUN_NAME" >&2; exit 1; }
+    echo "codec $C"   # CODEC_CKPT: any codec file (e.g. a last.ckpt); DEPTHS="$(seq 1 16)" for the per-depth sweep
     compgen -G "${C%.ckpt}.eval_$MAE.json" >/dev/null \
         || python midi_rvq.py eval --ckpt "$C" --data "data/$MAE" --max_pieces "${EVAL_PIECES:-30}" | grep -v '^piece'
     OUT="temp/codec_diag/$RUN_NAME"; mkdir -p "$OUT"
     for depth in ${DEPTHS:-8 12 16}; do
-        for spec in $MAE:all $ARIA:val; do
+        for spec in ${DIAG_SETS:-$MAE:all $ARIA:val}; do
             python codec_diag.py --ckpt "$C" --data "data/${spec%%:*}" --split "${spec##*:}" \
                 --pieces "${DIAG_PIECES:-30}" --depth "$depth" --out "$OUT/diag_${spec%%:*}_${spec##*:}_q$depth.json"
         done
