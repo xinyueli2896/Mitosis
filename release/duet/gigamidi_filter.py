@@ -96,16 +96,18 @@ def filt(args):
     files = _parquets(args.root)
     names = pq.ParquetFile(files[0]).schema_arrow.names
     nom, spl, md5 = _col(names, 'NOMML'), _col(names, 'split'), _col(names, 'md5')
+    ninst = _col(names, 'NOMML_Instrument')
     if nom is None or _col(names, 'music') is None:
         sys.exit(f'need columns music and NOMML; have {names}')
-    cols = [c for c in ('music', nom, spl, md5) if c]
+    cols = [c for c in ('music', nom, spl, md5, ninst) if c]
     c = collections.Counter()
     kept_groups = collections.Counter()
     hours = collections.Counter()
     seen = set()
     for f in files:
         pf = pq.ParquetFile(f)
-        split_hint = next((s for s in ('train', 'validation', 'test') if s in os.path.basename(f)), 'train')
+        parts = os.path.relpath(f, args.root).replace(os.sep, '/').split('/')
+        split_hint = next((s for s in ('train', 'validation', 'test') if any(s in q for q in parts)), 'train')
         for b in range(pf.num_row_groups):
             for r in pf.read_row_group(b, columns=cols).to_pylist():
                 c['rows'] += 1
@@ -116,7 +118,13 @@ def filt(args):
                     seen.add(key)
                 vals = list(r.get(nom) or [])
                 c['tracks'] += len(vals)
-                c['tracks_expressive'] += sum(v is not None and v >= EXPRESSIVE_NOMML for v in vals)
+                n_any = sum(v is not None and v >= EXPRESSIVE_NOMML for v in vals)
+                c['tracks_expressive'] += n_any
+                if len(vals) > 1:
+                    c['multitrack'] += 1
+                if len(vals) < args.min_pitched or n_any < args.min_expressive:
+                    continue          # cannot pass; skip the MIDI parse (most rows)
+                c['parsed'] += 1
                 try:
                     pm = pretty_midi.PrettyMIDI(io.BytesIO(r['music']))
                 except Exception:
@@ -126,14 +134,21 @@ def filt(args):
                     c['nomml_len_mismatch'] += 1; continue
                 pitched = [(i, v) for i, v in zip(ins, vals) if not i.is_drum]
                 n_expr = sum(v is not None and v >= EXPRESSIVE_NOMML for _, v in pitched)
-                if len(ins) > 1:
-                    c['multitrack'] += 1
-                if n_expr >= 1:
-                    c['ge1_expressive_pitched'] += 1
                 if len(pitched) < args.min_pitched or n_expr < args.min_expressive:
                     continue
                 if pm.get_end_time() > args.max_seconds:
                     c['too_long'] += 1; continue
+                if pm.get_end_time() < args.min_seconds:
+                    c['too_short'] += 1; continue
+                if ninst and len(r.get(ninst) or []) == len(ins):
+                    c['label_checked'] += 1
+                    c['label_drum_mismatch'] += sum(i.is_drum != ('drum' in (g or '').lower())
+                                                    for i, g in zip(ins, r[ninst]))
+                # DNVR (paper: unique velocities / 127 >= 40.965%) on the expressive pitched tracks
+                dnvr = [len({n.velocity for n in i.notes}) / 127 for i, v in pitched
+                        if v is not None and v >= EXPRESSIVE_NOMML]
+                if sum(d >= 0.40965 for d in dnvr) < args.min_dnvr_tracks:
+                    c['low_velocity_variety'] += 1; continue
                 split = (r.get(spl) if spl else None) or split_hint
                 split = {'valid': 'validation', 'val': 'validation'}.get(split, split)
                 out = os.path.join(args.out, split)
@@ -145,7 +160,7 @@ def filt(args):
                 hours[split] += pm.get_end_time() / 3600
                 for i in ins:
                     kept_groups[('keys_guitar', 'bass', 'other', 'drums')[_group(i)]] += 1
-            if c['rows'] % 100000 < 2000:
+            if b % 20 == 0:
                 print(f'[{f.split("/")[-1]} rg {b}] {dict(c)}', flush=True)
             if args.max_rows and c['rows'] >= args.max_rows:
                 break
@@ -154,7 +169,8 @@ def filt(args):
     summary = {'counts': dict(c), 'hours': {k: round(v, 1) for k, v in hours.items()},
                'kept_tracks_per_group': dict(kept_groups),
                'rule': f'>= {args.min_pitched} pitched instruments, >= {args.min_expressive} '
-                       f'with NOMML >= {EXPRESSIVE_NOMML}, <= {args.max_seconds} s'}
+                       f'with NOMML >= {EXPRESSIVE_NOMML}, >= {args.min_dnvr_tracks} of those with DNVR >= 40.965%, '
+                       f'{args.min_seconds}-{args.max_seconds} s'}
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, 'summary.json'), 'w') as fh:
         json.dump(summary, fh, indent=1)
@@ -170,6 +186,9 @@ def main():
     f.add_argument('--min_pitched', type=int, default=2)
     f.add_argument('--min_expressive', type=int, default=2)
     f.add_argument('--max_seconds', type=float, default=1200)
+    f.add_argument('--min_seconds', type=float, default=30, help='drops the short loops GigaMIDI is full of')
+    f.add_argument('--min_dnvr_tracks', type=int, default=1,
+                   help='expressive pitched tracks that must also pass the DNVR velocity check (0 = off)')
     f.add_argument('--max_rows', type=int, default=0, help='stop after this many rows (0 = all); for a quick count')
     args = ap.parse_args()
     {'probe': probe, 'filter': filt}[args.cmd](args)
