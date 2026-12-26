@@ -90,6 +90,44 @@ def probe(args):
                 return
 
 
+def mismatch(args):
+    """Kept files whose NOMML_Instrument drum labels disagree with the parsed tracks."""
+    import pyarrow.parquet as pq
+    import pretty_midi
+    labels = collections.Counter()
+    shown = 0
+    for f in _parquets(args.root):
+        pf = pq.ParquetFile(f)
+        for b in range(pf.num_row_groups):
+            for r in pf.read_row_group(b, columns=['music', 'md5', 'NOMML', 'NOMML_Instrument']).to_pylist():
+                vals, lab = list(r['NOMML'] or []), list(r['NOMML_Instrument'] or [])
+                if sum(v is not None and v >= EXPRESSIVE_NOMML for v in vals) < 2 or len(lab) != len(vals):
+                    continue
+                try:
+                    pm = pretty_midi.PrettyMIDI(io.BytesIO(r['music']))
+                except Exception:
+                    continue
+                ins = [i for i in pm.instruments if i.notes]
+                if len(ins) != len(vals):
+                    continue
+                for i, g in zip(ins, lab):
+                    labels[(g, 'drum' if i.is_drum else 'pitched')] += 1
+                bad = [k for k, (i, g) in enumerate(zip(ins, lab)) if i.is_drum != ('drum' in (g or '').lower())]
+                if bad and shown < args.rows:
+                    shown += 1
+                    print(f'\n{r["md5"]}  NOMML {vals}')
+                    for k, (i, g) in enumerate(zip(ins, lab)):
+                        print(f'  {"!" if k in bad else " "} label {g!r:28} prog {i.program:3d} drum {int(i.is_drum)} '
+                              f'notes {len(i.notes):5d} name {i.name!r}')
+            if sum(labels.values()) > 200000:
+                break
+        if sum(labels.values()) > 200000:
+            break
+    print('\nlabel x parsed type, over', sum(labels.values()), 'tracks:')
+    for (g, t), n in labels.most_common(40):
+        print(f'  {n:7d}  {g!r:30} {t}')
+
+
 def filt(args):
     import pyarrow.parquet as pq
     import pretty_midi
@@ -181,6 +219,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('probe'); p.add_argument('--root', required=True); p.add_argument('--rows', type=int, default=3)
+    m = sub.add_parser('mismatch'); m.add_argument('--root', required=True); m.add_argument('--rows', type=int, default=8)
     f = sub.add_parser('filter')
     f.add_argument('--root', required=True); f.add_argument('--out', required=True)
     f.add_argument('--min_pitched', type=int, default=2)
@@ -191,7 +230,7 @@ def main():
                    help='expressive pitched tracks that must also pass the DNVR velocity check (0 = off)')
     f.add_argument('--max_rows', type=int, default=0, help='stop after this many rows (0 = all); for a quick count')
     args = ap.parse_args()
-    {'probe': probe, 'filter': filt}[args.cmd](args)
+    {'probe': probe, 'mismatch': mismatch, 'filter': filt}[args.cmd](args)
 
 
 if __name__ == '__main__':

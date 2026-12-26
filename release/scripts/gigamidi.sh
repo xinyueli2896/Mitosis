@@ -15,7 +15,7 @@
 # Knobs: GIGA_ROOT (/nfs-stor/xinyue.li/data/gigamidi), GIGA_OUT ($GIGA_ROOT/expressive_mt),
 #   GIGA_VERSION (v2.0.0), MIN_PITCHED (2), MIN_EXPRESSIVE (2), MAX_ROWS (0 = all)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-STAGE="${1:?usage: gigamidi.sh download|probe|filter}"
+STAGE="${1:?usage: gigamidi.sh download|probe|mismatch|filter}"
 
 GIGA_ROOT="${GIGA_ROOT:-/nfs-stor/xinyue.li/data/gigamidi}"
 GIGA_OUT="${GIGA_OUT:-$GIGA_ROOT/expressive_mt}"
@@ -50,6 +50,9 @@ EOF
 probe)
     python gigamidi_filter.py probe --root "$GIGA_ROOT"
     ;;
+mismatch)   # files whose per-track instrument labels disagree with the parsed drum flags
+    python gigamidi_filter.py mismatch --root "$GIGA_ROOT"
+    ;;
 filter)
     python gigamidi_filter.py filter --root "$GIGA_ROOT" --out "$GIGA_OUT" \
         --min_pitched "${MIN_PITCHED:-2}" --min_expressive "${MIN_EXPRESSIVE:-2}" --max_rows "${MAX_ROWS:-0}"
@@ -57,5 +60,5 @@ filter)
         [[ -d "$GIGA_OUT/$s" ]] && echo "$s: $(find "$GIGA_OUT/$s" -name '*.mid' | wc -l) files"
     done
     ;;
-*) echo "unknown stage '$STAGE' (download probe filter)" >&2; exit 1 ;;
+*) echo "unknown stage '$STAGE' (download probe mismatch filter)" >&2; exit 1 ;;
 esac
