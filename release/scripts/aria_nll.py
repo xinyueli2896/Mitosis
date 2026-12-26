@@ -79,11 +79,11 @@ def main():
 
     sets = sorted({os.path.basename(p.rstrip('/')) for r in a.runs for p in glob.glob(os.path.join(a.crops, r, '*/'))})
     for s in sets:
-        ref_dir = os.path.join(a.crops, 'ref', 'all' if s == 'unconditional' else s)
+        ref_dir = os.path.join(a.crops, 'ref', 'aria_colab_r' if s == 'unconditional' else s)  # see fmd.sh
         secs = a.uncond_seconds if s == 'unconditional' else a.cont_seconds
         # the pooled ref crops are 20 s continuation windows, so per-second numbers use 20 s for ref
         ref = folder(ref_dir, a.cont_seconds)
-        print(f'\n=== {s} (Aria NLL; ref = real {"continuations, pooled" if s == "unconditional" else "continuations"}) ===')
+        print(f'\n=== {s} (Aria NLL; ref = real {"Aria val continuations" if s == "unconditional" else "continuations"}) ===')
         print(f'{"model":44}{"n":>5}{"nll/tok":>10}{"gap/tok ↓":>11}{"nll/s":>10}{"tok/s":>9}')
         if ref:
             print(f'{"ground truth":44}{ref["n"]:5d}{ref["nll_tok"]:10.3f}{0.0:11.3f}{ref["nll_s"]:10.2f}{ref["tok_s"]:9.1f}')

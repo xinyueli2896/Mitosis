@@ -239,27 +239,29 @@ for f in sorted(glob.glob(sys.argv[1] + '/*.json')):
 PY
     ;;
 ar_sample)
-    C=$(cat "ckpt/$AR_RUN/codec.txt")
-    A=$(ls "ckpt/$AR_RUN"/*val_loss=*.ckpt 2>/dev/null \
-        | sed 's/.*val_loss=\([0-9.]*\)\.ckpt$/\1 &/' | sort -g | head -1 | cut -d' ' -f2-)
-    [[ -n "$A" ]] || { echo "ERROR: no val_loss checkpoint in ckpt/$AR_RUN" >&2; exit 1; }
-    echo "AR $A"; echo "codec $C"
-    # no diag json for this codec (e.g. last.ckpt) -> defaults; `|| true` keeps pipefail from killing the job silently
-    J=$(ls "${C%.ckpt}".eval_$MAE.json 2>/dev/null | head -1 || true)
-    [[ -n "$J" ]] || echo "no ${C%.ckpt}.eval_$MAE.json, using default read-out"
-    read TH GAP < <(python -c "import json,sys;d=json.load(open(sys.argv[1])) if sys.argv[1] else {};print(d.get('threshold',0.8),d.get('min_gap',2))" "$J")
-    echo "read-out: threshold $TH, min_gap $GAP"
-    OUT="temp/ar_samples/$AR_RUN${SAMPLE_TAG:+_$SAMPLE_TAG}"  # SAMPLE_TAG keeps sweeps apart
-    common=(--ckpt "$A" --codec "$C" --n "${N_SAMPLES:-8}" --per_piece "${PER_PIECE:-1}" --seconds "${AR_SECONDS:-30}" --temperature "${TEMP:-1.0}"
-            --top_k "${TOP_K:-250}" --threshold "$TH" --min_gap "$GAP" --decode_depth "${DECODE_DEPTH:-0}"
-            ${FINE_TEMP:+--fine_temperature "$FINE_TEMP" --fine_from "${FINE_FROM:-8}"})
-    # $MAE is held out whole; $ARIA's val pieces were never trained on; $POP was mixed in whole
-    for c in $MAE:all $ARIA:val $POP:val; do
-        python midi_ar.py sample "${common[@]}" --data "data/${c%%:*}" --split "${c##*:}" \
-            --out "$OUT/${c%%:*}" --prompt_seconds "${AR_PROMPT:-10}"
+    for AR_RUN in ${AR_RUN//+/ }; do   # AR_RUN may list several runs, '+'-separated, sampled one after another
+        C=$(cat "ckpt/$AR_RUN/codec.txt")
+        A=$(ls "ckpt/$AR_RUN"/*val_loss=*.ckpt 2>/dev/null \
+            | sed 's/.*val_loss=\([0-9.]*\)\.ckpt$/\1 &/' | sort -g | head -1 | cut -d' ' -f2-)
+        [[ -n "$A" ]] || { echo "ERROR: no val_loss checkpoint in ckpt/$AR_RUN" >&2; exit 1; }
+        echo "AR $A"; echo "codec $C"
+        # no diag json for this codec (e.g. last.ckpt) -> defaults; `|| true` keeps pipefail from killing the job silently
+        J=$(ls "${C%.ckpt}".eval_$MAE.json 2>/dev/null | head -1 || true)
+        [[ -n "$J" ]] || echo "no ${C%.ckpt}.eval_$MAE.json, using default read-out"
+        read TH GAP < <(python -c "import json,sys;d=json.load(open(sys.argv[1])) if sys.argv[1] else {};print(d.get('threshold',0.8),d.get('min_gap',2))" "$J")
+        echo "read-out: threshold $TH, min_gap $GAP"
+        OUT="temp/ar_samples/$AR_RUN${SAMPLE_TAG:+_$SAMPLE_TAG}"  # SAMPLE_TAG keeps sweeps apart
+        common=(--ckpt "$A" --codec "$C" --n "${N_SAMPLES:-8}" --per_piece "${PER_PIECE:-1}" --seconds "${AR_SECONDS:-30}" --temperature "${TEMP:-1.0}"
+                --top_k "${TOP_K:-250}" --threshold "$TH" --min_gap "$GAP" --decode_depth "${DECODE_DEPTH:-0}"
+                ${FINE_TEMP:+--fine_temperature "$FINE_TEMP" --fine_from "${FINE_FROM:-8}"})
+        # $MAE is held out whole; $ARIA's val pieces were never trained on; $POP was mixed in whole
+        for c in $MAE:all $ARIA:val $POP:val; do
+            python midi_ar.py sample "${common[@]}" --data "data/${c%%:*}" --split "${c##*:}" \
+                --out "$OUT/${c%%:*}" --prompt_seconds "${AR_PROMPT:-10}"
+        done
+        python midi_ar.py sample "${common[@]}" --out "$OUT/unconditional"
+        echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -60
     done
-    python midi_ar.py sample "${common[@]}" --out "$OUT/unconditional"
-    echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -60
     ;;
 *) echo "unknown stage '$STAGE' (data data_big train diag anim code_stats ar ar_check ar_eval ar_sample)" >&2; exit 1 ;;
 esac
