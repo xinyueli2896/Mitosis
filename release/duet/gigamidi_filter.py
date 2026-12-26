@@ -42,6 +42,15 @@ def _col(names, want):
     return low.get(want.lower())
 
 
+GM_FAMILIES = ['Piano', 'Chromatic Percussion', 'Organ', 'Guitar', 'Bass', 'Strings', 'Ensemble', 'Brass',
+               'Reed', 'Pipe', 'Synth Lead', 'Synth Pad', 'Synth Effects', 'Ethnic', 'Percussive', 'Sound Effects']
+
+
+def _family(inst):
+    """GigaMIDI's NOMML_Instrument label for a parsed track: 'Drums' or the GM program family."""
+    return 'Drums' if inst.is_drum else GM_FAMILIES[inst.program // 8]
+
+
 def _group(inst):
     """4 instrument groups for the multitrack codec: 0 keys+guitar, 1 bass, 2 other pitched, 3 drums."""
     if inst.is_drum:
@@ -111,8 +120,9 @@ def mismatch(args):
                 if len(ins) != len(vals):
                     continue
                 for i, g in zip(ins, lab):
-                    labels[(g, 'drum' if i.is_drum else 'pitched')] += 1
-                bad = [k for k, (i, g) in enumerate(zip(ins, lab)) if i.is_drum != ('drum' in (g or '').lower())]
+                    labels[(g, 'match' if _family(i) == g else _family(i))] += 1
+                labels[('FILE', 'all match' if all(_family(i) == g for i, g in zip(ins, lab)) else 'some differ')] += 1
+                bad = [k for k, (i, g) in enumerate(zip(ins, lab)) if _family(i) != g]
                 if bad and shown < args.rows:
                     shown += 1
                     print(f'\n{r["md5"]}  NOMML {vals}')
@@ -178,10 +188,16 @@ def filt(args):
                     c['too_long'] += 1; continue
                 if pm.get_end_time() < args.min_seconds:
                     c['too_short'] += 1; continue
-                if ninst and len(r.get(ninst) or []) == len(ins):
-                    c['label_checked'] += 1
-                    c['label_drum_mismatch'] += sum(i.is_drum != ('drum' in (g or '').lower())
-                                                    for i, g in zip(ins, r[ninst]))
+                if ninst:
+                    # NOMML is matched to tracks by position; the per-track labels must agree with the
+                    # parsed programs, or the order differs from GigaMIDI's and the labels are unusable
+                    lab = list(r.get(ninst) or [])
+                    if len(lab) != len(ins) or any(_family(i) != g for i, g in zip(ins, lab)):
+                        c['label_order_mismatch'] += 1
+                        if args.require_label_match:
+                            continue
+                    else:
+                        c['label_match'] += 1
                 # DNVR (paper: unique velocities / 127 >= 40.965%) on the expressive pitched tracks
                 dnvr = [len({n.velocity for n in i.notes}) / 127 for i, v in pitched
                         if v is not None and v >= EXPRESSIVE_NOMML]
@@ -225,6 +241,8 @@ def main():
     f.add_argument('--min_pitched', type=int, default=2)
     f.add_argument('--min_expressive', type=int, default=2)
     f.add_argument('--max_seconds', type=float, default=1200)
+    f.add_argument('--require_label_match', type=int, default=1,
+                   help='drop files whose NOMML_Instrument labels disagree with the parsed tracks (1) or keep them (0)')
     f.add_argument('--min_seconds', type=float, default=30, help='drops the short loops GigaMIDI is full of')
     f.add_argument('--min_dnvr_tracks', type=int, default=1,
                    help='expressive pitched tracks that must also pass the DNVR velocity check (0 = off)')
