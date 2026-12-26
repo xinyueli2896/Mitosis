@@ -14,6 +14,7 @@ duet/figures/*.pdf
 duet/figures/*.png
 duet/figures/*.tex
 duet/tb_logs/
+duet/logs_csv/
 duet/lightning_logs/
 duet/wandb/
 logs/
