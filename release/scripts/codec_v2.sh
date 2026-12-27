@@ -260,7 +260,7 @@ ar_sample)
                 --out "$OUT/${c%%:*}" --prompt_seconds "${AR_PROMPT:-10}"
         done
         python midi_ar.py sample "${common[@]}" --out "$OUT/unconditional"
-        echo "samples in $OUT:"; du -sh "$OUT"; ls "$OUT"/*/ | head -60
+        echo "samples in $OUT:"; du -sh "$OUT"; { ls "$OUT"/*/ | head -60; } || true   # head closes the pipe early: SIGPIPE must not end the loop under pipefail
     done
     ;;
 *) echo "unknown stage '$STAGE' (data data_big train diag anim code_stats ar ar_check ar_eval ar_sample)" >&2; exit 1 ;;
