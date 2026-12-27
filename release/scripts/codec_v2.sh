@@ -177,10 +177,13 @@ diag)
     done
     python - "$OUT" <<'PY'
 import glob, json, sys
-for f in sorted(glob.glob(sys.argv[1] + '/diag_*.json')):
+import re
+for f in sorted(glob.glob(sys.argv[1] + '/diag_*.json'), key=lambda f: (re.sub(r'_q\d+', '', f), int(re.search(r'_q(\d+)', f).group(1)))):
     d = json.load(open(f))
+    kf, pf = d.get('key_frame', {}).get('f1', float('nan')), d.get('pedal_frame', {}).get('f1', float('nan'))
     print(f"{f.rsplit('/', 1)[1][5:-5]:32s} P {d['precision']:.3f} R {d['recall']:.3f} F1 {d['f1']:.3f} "
-          f"offset F1 {d['f1_offset']:.3f}")
+          f"offset F1 {d['f1_offset']:.3f} vel MAE {d.get('velocity_mae_midi') or float('nan'):5.2f} "
+          f"key-down F1 {kf:.3f} pedal F1 {pf:.3f}")
 u = json.load(open(sorted(glob.glob(sys.argv[1] + '/diag_maestro*_q*.json'))[0])).get('codebook_usage', {})
 print('codebook usage (MAESTRO val, share of codes used / perplexity):')
 print('  ' + '  '.join(f"{q} {v['used']:.2f}/{v['perplexity']:.0f}" for q, v in u.items()))

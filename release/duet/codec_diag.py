@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 import numpy as np
 import torch
 
-from midi_rvq import decode_probs, encode_piece, load, notes_to_roll, piece_roller, roll_to_note_list
+from midi_rvq import N_KEYS, decode_probs, encode_piece, load, notes_to_roll, piece_roll, piece_roller, roll_to_note_list
 from preprocess_time_grid import CODEC_MS, Corpus
 
 ONSET_TOL = 2  # frames (40 ms), as note_f1
@@ -133,7 +133,8 @@ def main():
     miss_cause = Counter()
     by = {k: [Counter(), Counter()] for k in ('density', 'chord', 'register', 'velocity', 'duration')}  # [ref, miss]
     spur = Counter()
-    off_err, off_err_long, vel_err = [], [], []
+    off_err, off_err_long, vel_err, vel_abs = [], [], [], []
+    fr = Counter()  # frame-level key-down and pedal confusion (roll v2 only): tp, fp, fn, tn per kind
     piece_rows = []
     cache = []
     tpo = 0
@@ -153,6 +154,13 @@ def main():
         probs = decode_probs(model, codes, device)
         on_p, fr_p, vel = probs[0], probs[-2], probs[-1]  # onset, (pedal-free in v2) frame, velocity
         est = model.readout(probs, th, gap)
+        if model.v == 2:  # key-down (pedal-free) and sustain-pedal frames, vs the v2 input roll
+            r2 = piece_roll(c, i, 0, n_frames, 2)
+            T_ = min(r2.shape[-1], probs[2].shape[-1])
+            for kind, rr, pp in (('key', r2[2, :N_KEYS, :T_] > 0.5, probs[2][:N_KEYS, :T_] >= 0.5),
+                                 ('pedal', r2[2, N_KEYS, :T_] > 0.5, probs[2][N_KEYS, :T_] >= 0.5)):
+                fr[kind + '_tp'] += int((rr & pp).sum()); fr[kind + '_fp'] += int((~rr & pp).sum())
+                fr[kind + '_fn'] += int((rr & ~pp).sum()); fr[kind + '_tn'] += int((~rr & ~pp).sum())
         m = match(ref, est)
         tpo += sum(abs(est[j][1] - ref[i_][1]) <= max(ONSET_TOL, 0.2 * (ref[i_][1] - ref[i_][0])) for i_, j in m.items())
         if a.sweep and model.v == 1:
@@ -176,6 +184,7 @@ def main():
                 d = n[1] - e
                 (off_err_long if e - t >= 50 else off_err).append(d)
                 vel_err.append(abs(n[3] // 8 - v // 8))
+                vel_abs.append(abs(n[3] - round(float(roll[2][k, t]) * 127)))  # est (bin centre) vs true MIDI velocity
                 continue
             restrike = t > 0 and frame_on[k, t - 1]
             near = any(n[2] == k and ONSET_TOL < abs(n[0] - t) <= 5 for n in est)
@@ -234,6 +243,13 @@ def main():
                                               'too_late': round(float(np.mean(x > 2)), 3)}
     ve = np.array(vel_err)
     res['velocity_bin_err'] = {'exact': round(float(np.mean(ve == 0)), 3), 'within_1': round(float(np.mean(ve <= 1)), 3)}
+    res['velocity_mae_midi'] = round(float(np.mean(vel_abs)), 2) if vel_abs else None
+    for kind in ('key', 'pedal'):
+        tp, fp, fn, tn = (fr[f'{kind}_{x}'] for x in ('tp', 'fp', 'fn', 'tn'))
+        if tp + fp + fn + tn:
+            res[f'{kind}_frame'] = {'f1': round(2 * tp / max(1, 2 * tp + fp + fn), 4),
+                                    'accuracy': round((tp + tn) / (tp + fp + fn + tn), 4),
+                                    'ref_share_on': round((tp + fn) / (tp + fp + fn + tn), 4)}
     pr = np.array([r[2] for r in piece_rows]), np.array([r[5] for r in piece_rows])
     res['corr_density_f1'] = round(float(np.corrcoef(*pr)[0, 1]), 3) if len(piece_rows) > 2 else None
     if a.sweep and model.v == 1:
