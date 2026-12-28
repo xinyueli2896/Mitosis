@@ -48,11 +48,16 @@
 #           >= FINE_FROM (8) at their own temperature. Codes are kept as <stem>.codes.npy.
 #   mt_data  (CPU) the multitrack pilot corpora from the GigaMIDI expressive subset
 #           (scripts/gigamidi.sh filter): $MT_TRAIN from $GIGA_MT/train, $MT_VAL from
-#           $GIGA_MT/validation (test stays held out). Every track is kept, drums too.
-#   mt_train  the multitrack codec (roll v3: one v2 roll per instrument group, keys/guitar,
-#           bass, other, drums; [16, 89, T]) on ONE GPU, same recipe as v2b (16 codebooks,
-#           q_dropout 0.5, stride 4). RUN_NAME defaults to rvq_mt_v3q16. TensorBoard logs
-#           val_note_f1{,_q8,_q12}_<group>; the pilot passes at about 0.85 per group at 8 and 12.
+#           $GIGA_MT/validation (test stays held out). Every track is kept, drums too, with
+#           a track id per note and each track's own pedal.
+#   mt_train  the multitrack codec on ONE GPU, same recipe as v2b (16 codebooks, q_dropout 0.5,
+#           stride 4). MT_MODE=track (default): the per-track codec, the v2 piano codec run on
+#           one track at a time (any number of instruments; TuttiLM later lists the active
+#           tracks per frame, cp-style), fine-tuned from INIT_CKPT (ckpt/rvq_v2b_crt05/last.ckpt;
+#           INIT_CKPT=none trains from scratch); RUN_NAME rvq_mt_track_q16. MT_MODE=group: the
+#           4-group roll v3 baseline (keys/guitar, bass, other, drums merged; [16, 89, T]), RUN_NAME
+#           rvq_mt_v3q16. TensorBoard logs val_note_f1{,_q8,_q12}_<group>; the pilot passes at
+#           about 0.85 per group at 8 and 12 codebooks.
 #
 # Train the codec on ONE GPU at BATCH_SIZE=32: the 2-GPU DDP run learned far
 # slower (val_note_f1 0.48 vs 0.62 at 10k steps) for reasons not found yet.
@@ -167,7 +172,7 @@ mt_data)
     JOBS="${SLURM_CPUS_PER_TASK:-8}"
     for spec in "$MT_TRAIN:train" "$MT_VAL:validation"; do
         c=${spec%%:*}; d="$GIGA_MT/${spec##*:}"
-        [[ -f "data/$c.keydur.bin" ]] && { echo "data/$c exists, skipped"; continue; }
+        [[ -f "data/$c.track.bin" ]] && { echo "data/$c exists, skipped"; continue; }
         need "$d" "run scripts/gigamidi.sh filter first (GIGA_OUT=$GIGA_MT) or set GIGA_MT"
         python preprocess_time_grid.py prep --name "$c" --midi_dir "$d" --max_minutes 21 --jobs "$JOBS"
     done
@@ -183,11 +188,22 @@ PY
     done
     ;;
 mt_train)
-    for c in $MT_TRAIN $MT_VAL; do need "data/$c.keydur.bin" "run codec_v2.sh mt_data first"; done
+    for c in $MT_TRAIN $MT_VAL; do need "data/$c.track.bin" "run codec_v2.sh mt_data first"; done
     nvidia-smi --query-gpu=index,name,memory.used --format=csv
-    RUN_NAME="${RUN_NAME/#rvq_aria_pop909_r2q16d_s4/rvq_mt_v3q16}"
+    case "${MT_MODE:-track}" in
+    track)
+        RUN_NAME="${RUN_NAME/#rvq_aria_pop909_r2q16d_s4/rvq_mt_track_q16}"
+        INIT_CKPT="${INIT_CKPT:-ckpt/rvq_v2b_crt05/last.ckpt}"; [[ "$INIT_CKPT" == none ]] && INIT_CKPT=""
+        [[ -z "$INIT_CKPT" ]] || need "$INIT_CKPT" "set INIT_CKPT to the CRT codec, or INIT_CKPT=none"
+        MODE_ARGS=(--roll_version 2 --per_track 1 --prior_weight "${PRIOR_WEIGHT:-0.5}")
+        LR="${LR:-1e-4}"; MAX_STEPS="${MAX_STEPS:-60000}" ;;
+    group)
+        RUN_NAME="${RUN_NAME/#rvq_aria_pop909_r2q16d_s4/rvq_mt_v3q16}"
+        MODE_ARGS=(--roll_version 3) ;;
+    *) echo "ERROR: MT_MODE is track or group" >&2; exit 1 ;;
+    esac
     python midi_rvq.py train --data "data/$MT_TRAIN" --val_data "data/$MT_VAL" --stride 4 --n_q 16 --q_dropout 0.5 \
-        --roll_version 3 --max_steps "${MAX_STEPS:-120000}" --batch_size "${BATCH_SIZE:-32}" --workers "${WORKERS:-6}" \
+        "${MODE_ARGS[@]}" --max_steps "${MAX_STEPS:-120000}" --batch_size "${BATCH_SIZE:-32}" --workers "${WORKERS:-6}" \
         --run_name "$RUN_NAME" --wandb "${WANDB:-0}" --lr "${LR:-3e-4}" ${INIT_CKPT:+--init_ckpt "$INIT_CKPT"}
     ;;
 train)

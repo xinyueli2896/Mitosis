@@ -293,8 +293,13 @@ class RollDataset(IterableDataset):
     """Random windows of a note corpus as [B, 3, 88, T] rolls (train: stretch and pitch shift)."""
 
     def __init__(self, prefix, n_frames, batch_size, split='train', stretch=0.1, max_shift=5, keep_drums=False,
-                 split_ratio=10, seed=None, version=1):
+                 split_ratio=10, seed=None, version=1, per_track=False):
         self.prefix, self.T, self.B, self.split, self.version = prefix, n_frames, batch_size, split, version
+        # per_track: each window is ONE track of a piece (its notes and its own pedal), a v2 roll, and
+        # batches are (rolls, instrument group of each window) for per-group validation
+        self.per_track = per_track
+        if per_track and (version != 2 or not os.path.isfile(prefix + '.track.bin')):
+            raise SystemExit(f'{prefix}: --per_track needs roll v2 and a corpus built with tracks (prep again)')
         if version >= 2 and not os.path.isfile(prefix + '.keydur.bin'):
             raise SystemExit(f'{prefix}: roll v2 needs key releases; rebuild it with preprocess_time_grid.py prep')
         self.stretch = stretch if split == 'train' else 0.0
@@ -321,13 +326,37 @@ class RollDataset(IterableDataset):
         sh = int(rng.integers(-self.max_shift, self.max_shift + 1)) if self.max_shift else 0
         return piece_roll(self.corpus, sid, s0, self.T, self.version, a, sh, self.keep_drums)
 
+    def track_window(self, sid, rng):
+        """(v2 roll of one random track of piece sid, its instrument group). The track is drawn uniformly
+        among the piece's tracks and the window is placed around one of its notes, so it is never empty."""
+        if self.corpus is None:
+            self.corpus = Corpus(self.prefix)
+        c = self.corpus
+        notes, tr = c.piece(sid), np.asarray(c.tracks(sid))
+        k = rng.choice(np.unique(tr))
+        m = tr == k
+        notes, kd = notes[m], np.asarray(c.key_release(sid))[m]
+        pt = np.asarray(c.pedal_tracks(sid))
+        ped = pt[pt[:, 2] == k, :2] if len(pt) else np.zeros((0, 2), np.uint32)
+        drums = int(notes['program'][0]) == 127
+        a = rng.uniform(1 - self.stretch, 1 + self.stretch) if self.stretch else 1.0
+        t = float(notes['onset_ms'][rng.integers(len(notes))]) * a
+        s0 = round(max(0.0, t - rng.uniform(0, self.T * CODEC_MS)) / CODEC_MS) * CODEC_MS
+        sh = 0 if drums else (int(rng.integers(-self.max_shift, self.max_shift + 1)) if self.max_shift else 0)
+        roll = notes_to_roll_v2(notes, kd, ped, s0, self.T, a, sh, keep_drums=drums)
+        return roll, int(program_group(notes['program'][:1])[0])
+
     def __iter__(self):
         rng = np.random.default_rng(self.seed)
         while True:
             order = rng.permutation(self.valid)
             order = np.resize(order, -(-len(order) // self.B) * self.B)  # a short split still fills batches
             for i in range(0, len(order), self.B):
-                yield torch.from_numpy(np.stack([self.window(sid, rng) for sid in order[i:i + self.B]]))
+                if self.per_track:
+                    w = [self.track_window(sid, rng) for sid in order[i:i + self.B]]
+                    yield (torch.from_numpy(np.stack([r for r, _ in w])), torch.tensor([g for _, g in w]))
+                else:
+                    yield torch.from_numpy(np.stack([self.window(sid, rng) for sid in order[i:i + self.B]]))
 
 
 def piece_roll(corpus, i, start_ms, n_frames, version=1, stretch=1.0, shift=0, keep_drums=False):
@@ -656,6 +685,8 @@ class MidiRVQ(L.LightningModule):
         return loss, parts, heads, codes
 
     def training_step(self, roll, i):
+        if isinstance(roll, (tuple, list)):  # per-track windows: (rolls, groups)
+            roll = roll[0]
         loss, parts, _, _ = self.losses(roll)
         self.log('train_loss', loss, prog_bar=True)
         for k, v in parts.items():
@@ -704,6 +735,10 @@ class MidiRVQ(L.LightningModule):
                     log(*self._f1s_groups(roll, self._probs(heads_n)), f'_q{n}')
 
     def validation_step(self, roll, i):
+        groups = None
+        if isinstance(roll, (tuple, list)):  # per-track windows: (rolls, groups)
+            roll, groups = roll
+            groups = groups.cpu().numpy()
         loss, parts, heads, codes = self.losses(roll)
         if self.G > 1:
             self.log('val_loss', loss, sync_dist=True)
@@ -715,13 +750,24 @@ class MidiRVQ(L.LightningModule):
         if 'prior_nmse' in parts:
             self.log('val_prior_nmse', parts['prior_nmse'], sync_dist=True)
         f = self._f1s(roll, self._probs(heads))
+        if groups is not None:  # per instrument group, at full depth and at 8 / 12 codebooks
+            def per_group(f, tag):
+                for j in range(N_GROUPS):
+                    if (groups == j).any():
+                        self.log(f'val_note_f1{tag}_{GROUP_NAMES[j]}', float(f[groups == j, 0].mean()), sync_dist=True)
+            per_group(f, '')
+            for n in (8, 12):
+                if n < codes.shape[-1] and self.hparams.get('q_dropout', 0) > 0:
+                    fn = self._f1s(roll, self.decode(codes[..., :n]))
+                    self.log(f'val_note_f1_q{n}', float(fn[:, 0].mean()), sync_dist=True)
+                    per_group(fn, f'_q{n}')
         self.log('val_note_f1', float(f[:, 0].mean()), sync_dist=True)
         self.log('val_note_offset_f1', float(f[:, 1].mean()), sync_dist=True)
         self.log('val_note_velocity_f1', float(f[:, 2].mean()), sync_dist=True)
         for q in range(codes.shape[-1]):
             self.log(f'val_codes_used_q{q}', float(codes[..., q].unique().numel()), sync_dist=True)
-        if self.hparams.get('q_dropout', 0) > 0:  # the shallowest prefix the codec was trained to decode
-            n = self.rvq.min_q
+        if self.hparams.get('q_dropout', 0) > 0 and not (groups is not None and self.rvq.min_q in (8, 12)):
+            n = self.rvq.min_q  # the shallowest prefix the codec was trained to decode
             self.log(f'val_note_f1_q{n}', float(self._f1s(roll, self.decode(codes[..., :n]))[:, 0].mean()),
                      sync_dist=True)
         return loss
@@ -818,15 +864,19 @@ def train(args):
             raise SystemExit(f'--init_ckpt does not match this model: missing {missing}, unexpected {unexpected}')
         print(f'initialized from {args.init_ckpt}' + (f' (new: {len(missing)} prior tensors)' if missing else ''))
     # with a separate validation corpus the main corpus needs no held-out pieces
+    pt = bool(getattr(args, 'per_track', 0))
+    if pt and args.mix_data and args.mix_frac > 0:
+        raise SystemExit('--per_track does not mix corpora yet')
     tr = RollDataset(args.data, args.frames, args.batch_size, split='all' if args.val_data else 'train',
-                     stretch=args.stretch, version=v)
+                     stretch=args.stretch, version=v, per_track=pt)
     if args.mix_data and args.mix_frac > 0:
         # the mixed corpus is training data in full (split 'all'); validate on a separate corpus
         tr = MixedRollDataset(tr, RollDataset(args.mix_data, args.frames, args.batch_size, split='all',
                                               stretch=args.stretch, version=v), args.mix_frac)
         print(f'training windows: {1 - args.mix_frac:.0%} {args.data}, {args.mix_frac:.0%} {args.mix_data}')
-    va = (RollDataset(args.val_data, args.frames, args.batch_size, split='all', seed=0, version=v) if args.val_data
-          else RollDataset(args.data, args.frames, args.batch_size, split='val', seed=0, version=v))
+    va = (RollDataset(args.val_data, args.frames, args.batch_size, split='all', seed=0, version=v, per_track=pt)
+          if args.val_data else RollDataset(args.data, args.frames, args.batch_size, split='val', seed=0, version=v,
+                                            per_track=pt))
     ckpt = L.callbacks.ModelCheckpoint(monitor='val_note_f1', mode='max', save_top_k=3, save_last=True,
                                        enable_version_counter=False, dirpath=f'ckpt/{name}',
                                        filename=name + '.{step}.{val_note_f1:.4f}')
@@ -965,6 +1015,9 @@ def main():
     t.add_argument('--n_codes', type=int, default=1024)
     t.add_argument('--stride', type=int, default=1,
                    help='20 ms roll frames per code frame (1, 2, 4, 8, 16); 4 = a code frame every 80 ms')
+    t.add_argument('--per_track', type=int, default=0,
+                   help='1: train on single-track windows (roll v2, one track and its own pedal per window), '
+                        'logging val note F1 per instrument group; needs a corpus built with tracks')
     t.add_argument('--roll_version', type=int, default=1, choices=[1, 2, 3],
                    help='1: onset/pedal-extended frame/velocity over 88 keys; 2: soft onset/offset, key-down frame, '
                         'velocity over 88 keys + a pedal row (needs a corpus built with key releases)')
