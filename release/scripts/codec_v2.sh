@@ -46,6 +46,13 @@
 #           SAMPLE_TAG appends _<tag> to the folder. DECODE_DEPTH=N also writes each sample
 #           decoded from its first N codebooks (<stem>_qN.mid); FINE_TEMP samples codebooks
 #           >= FINE_FROM (8) at their own temperature. Codes are kept as <stem>.codes.npy.
+#   mt_data  (CPU) the multitrack pilot corpora from the GigaMIDI expressive subset
+#           (scripts/gigamidi.sh filter): $MT_TRAIN from $GIGA_MT/train, $MT_VAL from
+#           $GIGA_MT/validation (test stays held out). Every track is kept, drums too.
+#   mt_train  the multitrack codec (roll v3: one v2 roll per instrument group, keys/guitar,
+#           bass, other, drums; [16, 89, T]) on ONE GPU, same recipe as v2b (16 codebooks,
+#           q_dropout 0.5, stride 4). RUN_NAME defaults to rvq_mt_v3q16. TensorBoard logs
+#           val_note_f1{,_q8,_q12}_<group>; the pilot passes at about 0.85 per group at 8 and 12.
 #
 # Train the codec on ONE GPU at BATCH_SIZE=32: the 2-GPU DDP run learned far
 # slower (val_note_f1 0.48 vs 0.62 at 10k steps) for reasons not found yet.
@@ -55,10 +62,12 @@
 #   MAESTRO_MIDI_ROOT (duet/data/maestro-v3.0.0-midi), ARIA_FILES (150000),
 #   RUN_NAME (rvq_aria_pop909_r2q16d_s4), MIX_FRAC (0.2), DIAG_PIECES (30)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-STAGE="${1:?usage: codec_v2.sh data|data_big|train|diag|code_stats|ar|ar_check|ar_eval|ar_sample}"
+STAGE="${1:?usage: codec_v2.sh data|data_big|mt_data|mt_train|train|diag|code_stats|ar|ar_check|ar_eval|ar_sample}"
 
 ARIA="aria_colab_r"; POP="pop909_midi_r"; MAE="maestro_val_midi_r"
 ARIA_FULL="aria_full_r"; POPX="pop909_pop1k7_r"; MAET="maestro_train_r"   # data_big
+MT_TRAIN="gigamidi_mt_train_r"; MT_VAL="gigamidi_mt_val_r"                  # mt_data
+GIGA_MT="${GIGA_MT:-/nfs-stor/xinyue.li/data/gigamidi/expressive_mt_v2}"
 RUN_NAME="${RUN_NAME:-rvq_aria_pop909_r2q16d_s4}"
 CODEC_RUN="${CODEC_RUN:-rvq_r2q16d_1gpu_test}"   # the 1-GPU v2b codec (MAESTRO F1 .928 at 12 codebooks)
 AR_RUN="${AR_RUN:-ar_v2b_q12_cp2}"
@@ -153,6 +162,33 @@ ok = len(b['count']) >= n and all((a[k] == b[k][:n]).all() for k in ('count', 'l
 print(f'{sys.argv[1]} ({n} pieces) is the head of {sys.argv[2]} ({len(b["count"])}):', 'yes' if ok else 'NO')
 sys.exit(0 if ok else 1)
 PY
+    ;;
+mt_data)
+    JOBS="${SLURM_CPUS_PER_TASK:-8}"
+    for spec in "$MT_TRAIN:train" "$MT_VAL:validation"; do
+        c=${spec%%:*}; d="$GIGA_MT/${spec##*:}"
+        [[ -f "data/$c.keydur.bin" ]] && { echo "data/$c exists, skipped"; continue; }
+        need "$d" "run scripts/gigamidi.sh filter first (GIGA_OUT=$GIGA_MT) or set GIGA_MT"
+        python preprocess_time_grid.py prep --name "$c" --midi_dir "$d" --max_minutes 21 --jobs "$JOBS"
+    done
+    for c in $MT_TRAIN $MT_VAL; do
+        python - "data/$c" <<'PY'
+import json, sys, numpy as np
+from midi_rvq import Corpus, program_group, GROUP_NAMES
+d = json.load(open(sys.argv[1] + '.json')); c = Corpus(sys.argv[1])
+g = np.bincount(np.concatenate([program_group(c.piece(i)['program']) for i in range(0, len(c), max(1, len(c) // 500))]), minlength=4)
+print(f"{sys.argv[1]}: {d['pieces']} pieces, {d['hours']} h; notes per group (sampled):",
+      dict(zip(GROUP_NAMES, (g / g.sum()).round(3).tolist())))
+PY
+    done
+    ;;
+mt_train)
+    for c in $MT_TRAIN $MT_VAL; do need "data/$c.keydur.bin" "run codec_v2.sh mt_data first"; done
+    nvidia-smi --query-gpu=index,name,memory.used --format=csv
+    RUN_NAME="${RUN_NAME/#rvq_aria_pop909_r2q16d_s4/rvq_mt_v3q16}"
+    python midi_rvq.py train --data "data/$MT_TRAIN" --val_data "data/$MT_VAL" --stride 4 --n_q 16 --q_dropout 0.5 \
+        --roll_version 3 --max_steps "${MAX_STEPS:-120000}" --batch_size "${BATCH_SIZE:-32}" --workers "${WORKERS:-6}" \
+        --run_name "$RUN_NAME" --wandb "${WANDB:-0}" --lr "${LR:-3e-4}" ${INIT_CKPT:+--init_ckpt "$INIT_CKPT"}
     ;;
 train)
     for c in $ARIA $POP $MAE; do need "data/$c.keydur.bin" "run codec_v2.sh data first"; done

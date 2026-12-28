@@ -206,6 +206,36 @@ def notes_to_roll_v2(notes, key_dur, pedal_ms, start_ms, n_frames, stretch=1.0, 
     return roll
 
 
+# ---------------------------------------------------------------- roll v3: multitrack (instrument groups)
+# One v2 roll per instrument group, stacked on the channel axis: [N_GROUPS * 4, 89, T]. Group 0 (keys and
+# guitar) carries the sustain pedal row; drums keep their GM drum-map pitches and are never transposed.
+N_GROUPS = 4
+GROUP_NAMES = ('keys_guitar', 'bass', 'other', 'drums')
+GROUP_PROGRAM = (0, 33, 48, 127)  # program written back for each group's notes
+
+
+def program_group(program):
+    """Instrument group of GM programs (array): 0 pianos/organs/guitars, 1 basses, 2 other pitched, 3 drums (127)."""
+    p = np.asarray(program, np.int64)
+    g = np.full(p.shape, 2, np.int64)
+    g[(p < 8) | ((p >= 16) & (p < 32))] = 0
+    g[(p >= 32) & (p < 40)] = 1
+    g[p == 127] = 3
+    return g
+
+
+def notes_to_roll_v3(notes, key_dur, pedal_ms, start_ms, n_frames, stretch=1.0, shift=0):
+    """[N_GROUPS * 4, 89, n_frames] float32: a v2 roll (onset, offset, key-down, velocity) per instrument group."""
+    g = program_group(notes['program']) if len(notes) else np.zeros(0, np.int64)
+    key_dur = np.asarray(key_dur)
+    out = []
+    for j in range(N_GROUPS):
+        m = g == j
+        out.append(notes_to_roll_v2(notes[m], key_dur[m], pedal_ms if j == 0 else (), start_ms, n_frames,
+                                    stretch, 0 if j == 3 else shift, keep_drums=j == 3))
+    return np.concatenate(out, 0)
+
+
 def max_filter_rows(p, win):
     """Running max over +-win frames along the last axis, edges clamped (scipy's maximum_filter1d, mode
     'nearest', without needing scipy)."""
@@ -265,7 +295,7 @@ class RollDataset(IterableDataset):
     def __init__(self, prefix, n_frames, batch_size, split='train', stretch=0.1, max_shift=5, keep_drums=False,
                  split_ratio=10, seed=None, version=1):
         self.prefix, self.T, self.B, self.split, self.version = prefix, n_frames, batch_size, split, version
-        if version == 2 and not os.path.isfile(prefix + '.keydur.bin'):
+        if version >= 2 and not os.path.isfile(prefix + '.keydur.bin'):
             raise SystemExit(f'{prefix}: roll v2 needs key releases; rebuild it with preprocess_time_grid.py prep')
         self.stretch = stretch if split == 'train' else 0.0
         self.max_shift = max_shift if split == 'train' else 0
@@ -301,7 +331,10 @@ class RollDataset(IterableDataset):
 
 
 def piece_roll(corpus, i, start_ms, n_frames, version=1, stretch=1.0, shift=0, keep_drums=False):
-    """Roll of piece i of a Corpus in the codec's input format (v1 [3, 88, T], v2 [4, 89, T])."""
+    """Roll of piece i of a Corpus in the codec's input format (v1 [3, 88, T], v2 [4, 89, T], v3 [16, 89, T])."""
+    if version == 3:
+        return notes_to_roll_v3(corpus.piece(i), corpus.key_release(i), corpus.pedal(i), start_ms, n_frames,
+                                stretch, shift)
     if version == 2:
         return notes_to_roll_v2(corpus.piece(i), corpus.key_release(i), corpus.pedal(i), start_ms, n_frames,
                                 stretch, shift, keep_drums)
@@ -519,7 +552,9 @@ class LatentPrior(nn.Module):
 
 class MidiRVQ(L.LightningModule):
     """roll_version 1: [3, 88, T] rolls (onset, pedal-extended frame, velocity).
-    roll_version 2: [4, 89, T] rolls (soft onset, soft offset, key-down frame, velocity; row 88 the pedal)."""
+    roll_version 2: [4, 89, T] rolls (soft onset, soft offset, key-down frame, velocity; row 88 the pedal).
+    roll_version 3: multitrack, one v2 roll per instrument group stacked on channels [N_GROUPS * 4, 89, T]. Heads
+    and losses run per group as v2 does, on a [B * N_GROUPS, ...] view; decode returns [B, N_GROUPS * 89, T]."""
 
     def __init__(self, n_q=4, n_codes=1024, dim=128, d=512, n_res=8, n_attn=4, lr=3e-4, total_steps=200000,
                  onset_pos_weight=10.0, commit_weight=0.25, stride=1, q_dropout=0.0, min_q=None, roll_version=1,
@@ -529,9 +564,10 @@ class MidiRVQ(L.LightningModule):
         self.stride = stride  # roll frames per code frame (1: a code frame every 20 ms)
         self.v = roll_version
         self.rows, ch, self.n_bin = (N_KEYS, 3, 2) if roll_version == 1 else (ROWS_V2, CH_V2, 3)
-        self.enc = Stack(ch * self.rows, dim, d, n_res, n_attn, down=stride)
+        self.G = N_GROUPS if roll_version == 3 else 1   # instrument groups (v3); the decoder emits G v2 rolls
+        self.enc = Stack(ch * self.G * self.rows, dim, d, n_res, n_attn, down=stride)
         self.rvq = ResidualVQ(n_q, n_codes, dim, q_dropout, min_q)
-        self.dec = Stack(dim, self.rows * (self.n_bin + N_VEL), d, n_res, n_attn, up=stride)
+        self.dec = Stack(dim, self.G * self.rows * (self.n_bin + N_VEL), d, n_res, n_attn, up=stride)
         # prior_weight > 0: CRT-style latent prior, weighted relative to the reconstruction loss (see losses)
         self.prior = LatentPrior(dim) if prior_weight > 0 else None
 
@@ -542,7 +578,7 @@ class MidiRVQ(L.LightningModule):
     def _heads(self, h):
         """Logits: v1 onset, frame [B, 88, T]; v2 onset, offset, frame [B, 89, T]; then velocity [B, rows, 16, T]."""
         B, _, T = h.shape
-        h = h.view(B, self.rows, self.n_bin + N_VEL, T)
+        h = h.reshape(B * self.G, self.rows, self.n_bin + N_VEL, T)  # v3: groups folded into the batch
         return tuple(h[:, :, j] for j in range(self.n_bin)) + (h[:, :, self.n_bin:],)
 
     def _probs(self, heads):
@@ -551,17 +587,28 @@ class MidiRVQ(L.LightningModule):
     def decode(self, codes):
         """codes [B, T, n <= n_q] -> per-row probabilities [B, rows, T * stride] (v1: onset, frame; v2: onset,
         offset, frame) and the velocity bin [B, rows, T * stride]."""
-        return self._probs(self._heads(self.dec(self.rvq.decode_codes(codes))))
+        p = self._probs(self._heads(self.dec(self.rvq.decode_codes(codes))))
+        if self.G > 1:  # [B * G, rows, T] -> [B, G * rows, T]
+            p = tuple(x.reshape(-1, self.G * self.rows, x.shape[-1]) for x in p)
+        return p
 
     def readout(self, probs, threshold=0.5, min_gap=0, frame_threshold=None):
         """Notes from one item's decoded numpy outputs (as decode returns them, batch index taken)."""
         if self.v == 1:
             return outputs_to_notes(*probs, threshold, min_gap, frame_threshold)
-        return outputs_to_notes_v2(*probs, threshold=threshold, offset_threshold=0.5,
-                                   frame_threshold=0.5 if frame_threshold is None else frame_threshold)
+        ft = 0.5 if frame_threshold is None else frame_threshold
+        if self.v == 3:  # (onset, end, key, velocity, program) per group, rows of group j at j*89 ...
+            R = self.rows
+            return sorted(n + (GROUP_PROGRAM[j],) for j in range(self.G) for n in outputs_to_notes_v2(
+                *(x[j * R:(j + 1) * R] for x in probs), threshold=threshold, offset_threshold=0.5,
+                frame_threshold=ft, fold=j == 0))
+        return outputs_to_notes_v2(*probs, threshold=threshold, offset_threshold=0.5, frame_threshold=ft)
 
     def reference(self, roll):
         """Reference notes of one numpy input roll, read the way readout reads outputs."""
+        if self.v == 3:
+            return sorted(n + (GROUP_PROGRAM[j],) for j in range(self.G)
+                          for n in roll_v2_to_note_list(roll[j * CH_V2:(j + 1) * CH_V2]))
         return roll_to_note_list(roll) if self.v == 1 else roll_v2_to_note_list(roll)
 
     def forward(self, roll):
@@ -576,6 +623,8 @@ class MidiRVQ(L.LightningModule):
             heads = self._heads(self.dec(q))
         else:
             heads, codes, commit = self(roll)
+        if self.G > 1:  # targets as G v2 rolls per item, matching the heads' [B * G, ...] layout
+            roll = roll.reshape(roll.shape[0] * self.G, CH_V2, self.rows, roll.shape[-1])
         pw = torch.tensor(self.hparams.onset_pos_weight, device=roll.device)
         bce = F.binary_cross_entropy_with_logits
         vel = heads[-1]
@@ -620,8 +669,48 @@ class MidiRVQ(L.LightningModule):
                           for kw in ({}, {'with_offset': True}, {'with_velocity': True})]
                          for b, est in ((b, self.readout([x[b] for x in probs])) for b in range(len(roll)))])
 
+    def _f1s_groups(self, roll, probs):
+        """v3: [B * G, 3] F1 of each (item, group) as v2 reads one roll, and a mask of the pairs with any notes."""
+        probs = [x.float().cpu().numpy() if x.is_floating_point() else x.cpu().numpy() for x in probs]
+        rolls = roll.reshape(-1, CH_V2, self.rows, roll.shape[-1]).float().cpu().numpy()
+        f, keep = [], []
+        for b in range(len(rolls)):
+            fold = b % self.G == 0
+            ref = outputs_to_notes_v2(rolls[b][0], rolls[b][1], rolls[b][2],
+                                      np.floor(rolls[b][3] * 127 / 8).astype(np.int64), fold=fold)
+            est = outputs_to_notes_v2(*[x[b] for x in probs], threshold=0.5, offset_threshold=0.5, frame_threshold=0.5,
+                                      fold=fold)
+            f.append([note_f1(ref, est, **kw)[2] for kw in ({}, {'with_offset': True}, {'with_velocity': True})])
+            keep.append(bool(ref) or bool(est))
+        return np.array(f), np.array(keep)
+
+    def _val_v3(self, roll, heads, codes):
+        """Note F1 over (item, group) pairs that hold notes, overall and per group, at full depth and at 8/12."""
+        def log(f, keep, tag):
+            g = np.arange(len(f)) % self.G
+            self.log(f'val_note_f1{tag}', float(f[keep, 0].mean()) if keep.any() else 0.0, sync_dist=True)
+            for j in range(self.G):
+                if (keep & (g == j)).any():
+                    self.log(f'val_note_f1{tag}_{GROUP_NAMES[j]}', float(f[keep & (g == j), 0].mean()), sync_dist=True)
+            return f[keep].mean(0) if keep.any() else np.zeros(3)
+
+        _, off, vel = log(*self._f1s_groups(roll, self._probs(heads)), '')
+        self.log('val_note_offset_f1', float(off), sync_dist=True)
+        self.log('val_note_velocity_f1', float(vel), sync_dist=True)
+        if self.hparams.get('q_dropout', 0) > 0:
+            for n in sorted({self.rvq.min_q, 8, 12}):
+                if n < codes.shape[-1]:
+                    heads_n = self._heads(self.dec(self.rvq.decode_codes(codes[..., :n])))
+                    log(*self._f1s_groups(roll, self._probs(heads_n)), f'_q{n}')
+
     def validation_step(self, roll, i):
         loss, parts, heads, codes = self.losses(roll)
+        if self.G > 1:
+            self.log('val_loss', loss, sync_dist=True)
+            self._val_v3(roll, heads, codes)
+            for q in range(codes.shape[-1]):
+                self.log(f'val_codes_used_q{q}', float(codes[..., q].unique().numel()), sync_dist=True)
+            return loss
         self.log('val_loss', loss, sync_dist=True)
         if 'prior_nmse' in parts:
             self.log('val_prior_nmse', parts['prior_nmse'], sync_dist=True)
@@ -876,7 +965,7 @@ def main():
     t.add_argument('--n_codes', type=int, default=1024)
     t.add_argument('--stride', type=int, default=1,
                    help='20 ms roll frames per code frame (1, 2, 4, 8, 16); 4 = a code frame every 80 ms')
-    t.add_argument('--roll_version', type=int, default=1, choices=[1, 2],
+    t.add_argument('--roll_version', type=int, default=1, choices=[1, 2, 3],
                    help='1: onset/pedal-extended frame/velocity over 88 keys; 2: soft onset/offset, key-down frame, '
                         'velocity over 88 keys + a pedal row (needs a corpus built with key releases)')
     t.add_argument('--q_dropout', type=float, default=0.0,
