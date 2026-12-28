@@ -85,6 +85,8 @@ def feats(n, t0, t1):
 
 
 def oa(x, y, lo, hi, bins=50):
+    # velocity uses 16 bins of 8 (BINS): the codec reads velocity out as 16 bin centres, so finer bins
+    # would score the quantisation, not the distribution
     """Overlapping area of two histograms on a shared range (1 = identical)."""
     x, y = np.asarray(x, float), np.asarray(y, float)
     x, y = x[np.isfinite(x)], y[np.isfinite(y)]
@@ -96,7 +98,8 @@ def oa(x, y, lo, hi, bins=50):
     return float(np.minimum(hx, hy).sum())
 
 
-RANGES = dict(pitch=(21, 109), vel=(1, 128), dur=(0, 3), ioi=(0, 1), cnt=(0, 40))
+RANGES = dict(pitch=(21, 109), vel=(0, 128), dur=(0, 3), ioi=(0, 1), cnt=(0, 40))
+BINS = dict(pitch=88, vel=16, dur=50, ioi=50, cnt=40)
 
 
 def pooled(ns, t0, t1):
@@ -192,7 +195,7 @@ def main():
                 result.setdefault(s, {})['ground_truth'] = row
                 gt_done = True
             row = {k: mean(gen_rows, k) for k, _, _ in COLS}
-            row.update({f'OA_{k}': oa(pn[k], pg[k], *RANGES[k]) for k in OAS})
+            row.update({f'OA_{k}': oa(pn[k], pg[k], *RANGES[k], bins=BINS[k]) for k in OAS})
             row['n'] = len(gen_rows)
             print(f'{run[:44]:44}' + ''.join(f'{row[k]:10.3f}' for k, _, _ in COLS) +
                   ''.join(f'{row["OA_" + k]:11.3f}' for k in OAS))
@@ -209,7 +212,7 @@ def main():
         rows = [feats(n, 0, T) for n in ns]
         pn = pooled(ns, 0, T)
         row = {k: mean(rows, k) for k, _, _ in COLS[:8]}
-        row.update({f'OA_{k}': oa(pn[k], pg[k], *RANGES[k]) for k in OAS})
+        row.update({f'OA_{k}': oa(pn[k], pg[k], *RANGES[k], bins=BINS[k]) for k in OAS})
         print(f'{run[:44]:44}' + ''.join(f'{row[k]:10.3f}' for k, _, _ in COLS[:8]) +
               ''.join(f'{row["OA_" + k]:11.3f}' for k in OAS))
         result.setdefault('unconditional', {})[run] = row
