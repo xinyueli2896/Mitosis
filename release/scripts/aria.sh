@@ -15,7 +15,7 @@
 #   HF_TOKEN    sent if set (the dataset is public)
 # Then build the note corpus with scripts/prep_data.sh, MIDI_DIRS=$ARIA_ROOT/<subset>.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-STAGE="${1:?usage: aria.sh download}"
+STAGE="${1:?usage: aria.sh download|inspect}"
 
 ARIA_ROOT="${ARIA_ROOT:-$DUET/data/aria-midi}"
 SUBSET="${SUBSET:-deduped}"
@@ -42,5 +42,20 @@ download)
     touch "$dst/.done"
     echo "unpacked to $dst; delete $tgz once the corpus is built"
     ;;
-*) echo "unknown stage '$STAGE' (download)" >&2; exit 1 ;;
+inspect)  # layout and metadata of an unpacked subset, to plan the held-out filter
+    dst="$ARIA_ROOT/$SUBSET"; need "$dst/.done" "run aria.sh download with SUBSET=$SUBSET first"
+    echo "files: $(find "$dst" -name '*.mid' | wc -l)"; find "$dst" -name '*.mid' | head -5
+    find "$dst" -maxdepth 3 -type d | head -10; find "$dst" -name '*.json' | head -5
+    for m in $(find "$dst" -name '*.json' | head -2); do
+        python - "$m" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(sys.argv[1], type(d).__name__, len(d))
+items = list(d.items())[:3] if isinstance(d, dict) else list(enumerate(d[:3]))
+for k, v in items:
+    print(' ', repr(k), json.dumps(v, default=str)[:600])
+PY
+    done
+    ;;
+*) echo "unknown stage '$STAGE' (download inspect)" >&2; exit 1 ;;
 esac
