@@ -296,9 +296,16 @@ def list_inputs(midi_dirs, maestro_root, maestro_split='train', exclude_dirs=())
 
 
 def build_corpus(name, midi_dirs, maestro_root=None, pedal=True, max_minutes=30.0, max_files=None, jobs=-1,
-                 chunk=4096, maestro_split='train', exclude_dirs=(), drop_tracks=()):
+                 chunk=4096, maestro_split='train', exclude_dirs=(), drop_tracks=(), exclude_list=None):
     from joblib import Parallel, delayed
     files = list_inputs(midi_dirs, maestro_root, maestro_split, exclude_dirs)
+    n_listed = 0
+    if exclude_list:  # file names (one per line) to leave out, e.g. held-out pieces (scripts/aria_holdout.py)
+        with open(exclude_list) as f:
+            skip = {line.strip() for line in f if line.strip()}
+        n_listed = len(files)
+        files = [(s, p) for s, p in files if os.path.basename(p) not in skip]
+        print(f'{exclude_list}: left out {n_listed - len(files)} of {n_listed} files', flush=True)
     if max_files:
         files = files[:max_files]
     print(f'{len(files)} MIDI files', flush=True)
@@ -322,7 +329,8 @@ def build_corpus(name, midi_dirs, maestro_root=None, pedal=True, max_minutes=30.
     meta = write_corpus(f'data/{name}', items())
     meta.update(skipped=stats, pedal_folded=pedal, sources=sorted({s for s, _ in files}),
                 files_per_source={s: sum(1 for x, _ in files if x == s) for s in sorted({s for s, _ in files})},
-                dropped_tracks=sorted(drop_tracks))
+                dropped_tracks=sorted(drop_tracks),
+                excluded_by_list=(n_listed - len(files)) if exclude_list else 0)
     with open(f'data/{name}.json', 'w') as f:
         json.dump(meta, f, indent=1)
     print(json.dumps(meta, indent=1), flush=True)
@@ -507,6 +515,7 @@ def main():
     p.add_argument('--max_minutes', type=float, default=30.0, help='skip longer pieces (usually broken files)')
     p.add_argument('--max_files', type=int, default=None)
     p.add_argument('--exclude_dir', nargs='*', default=[], help='folder names not to descend into, e.g. versions')
+    p.add_argument('--exclude_list', default=None, help='file of MIDI file names (one per line) to leave out')
     p.add_argument('--drop_tracks', nargs='*', default=[], help='instrument names (any case) to leave out, e.g. chord')
     p.add_argument('--jobs', type=int, default=-1)
     u = sub.add_parser('subset', help='data/<name> -> a random N-piece corpus data/<out>')
@@ -525,7 +534,8 @@ def main():
             sys.exit('give --midi_dir and/or --maestro_root')
         build_corpus(args.name, args.midi_dir, args.maestro_root, bool(args.pedal), args.max_minutes,
                      args.max_files, args.jobs, maestro_split=args.maestro_split,
-                     exclude_dirs=tuple(args.exclude_dir), drop_tracks=tuple(t.lower() for t in args.drop_tracks))
+                     exclude_dirs=tuple(args.exclude_dir), drop_tracks=tuple(t.lower() for t in args.drop_tracks),
+                     exclude_list=args.exclude_list)
     elif args.stage == 'subset':
         subset_corpus(f'data/{args.name}', f'data/{args.out}', args.pieces, args.seed)
     else:

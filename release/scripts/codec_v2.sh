@@ -46,6 +46,11 @@
 #           SAMPLE_TAG appends _<tag> to the folder. DECODE_DEPTH=N also writes each sample
 #           decoded from its first N codebooks (<stem>_qN.mid); FINE_TEMP samples codebooks
 #           >= FINE_FROM (8) at their own temperature. Codes are kept as <stem>.codes.npy.
+#   data_pruned  (CPU) $ARIA_PRUNED from Aria pruned (ARIA_PRUNED_DIR, ~821k files, about
+#           the data Aria itself trained on), with every piece held out by $ARIA_FULL's val
+#           split left out: same recording id, or same composition via the metadata json
+#           (scripts/aria_holdout.py; list and counts in data/${ARIA_PRUNED}_exclude.{txt,json}).
+#           The Aria-only baseline: ar with AR_DATA=$ARIA_PRUNED AR_MIX=none.
 #   mt_data  (CPU) the multitrack pilot corpora from the GigaMIDI expressive subset
 #           (scripts/gigamidi.sh filter): $MT_TRAIN from $GIGA_MT/train, $MT_VAL from
 #           $GIGA_MT/validation (test stays held out). Every track is kept, drums too, with
@@ -67,10 +72,11 @@
 #   MAESTRO_MIDI_ROOT (duet/data/maestro-v3.0.0-midi), ARIA_FILES (150000),
 #   RUN_NAME (rvq_aria_pop909_r2q16d_s4), MIX_FRAC (0.2), DIAG_PIECES (30)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-STAGE="${1:?usage: codec_v2.sh data|data_big|mt_data|mt_train|train|diag|code_stats|ar|ar_check|ar_eval|ar_sample}"
+STAGE="${1:?usage: codec_v2.sh data|data_big|data_pruned|mt_data|mt_train|train|diag|code_stats|ar|ar_check|ar_eval|ar_sample}"
 
 ARIA="aria_colab_r"; POP="pop909_midi_r"; MAE="maestro_val_midi_r"
 ARIA_FULL="aria_full_r"; POPX="pop909_pop1k7_r"; MAET="maestro_train_r"   # data_big
+ARIA_PRUNED="aria_pruned_r"                                                  # data_pruned
 MT_TRAIN="gigamidi_mt_train_r"; MT_VAL="gigamidi_mt_val_r"                  # mt_data
 GIGA_MT="${GIGA_MT:-/nfs-stor/xinyue.li/data/gigamidi/expressive_mt_v2}"
 RUN_NAME="${RUN_NAME:-rvq_aria_pop909_r2q16d_s4}"
@@ -167,6 +173,19 @@ ok = len(b['count']) >= n and all((a[k] == b[k][:n]).all() for k in ('count', 'l
 print(f'{sys.argv[1]} ({n} pieces) is the head of {sys.argv[2]} ({len(b["count"])}):', 'yes' if ok else 'NO')
 sys.exit(0 if ok else 1)
 PY
+    ;;
+data_pruned)
+    D="${ARIA_PRUNED_DIR:-/nfs-stor/xinyue.li/data/aria-midi/pruned}"
+    need "$D/.done" "scripts/aria.sh download with SUBSET=pruned first, or set ARIA_PRUNED_DIR"
+    need "data/$ARIA_FULL.txt" "build $ARIA_FULL first (codec_v2.sh data_big): its val split defines the held-out pieces"
+    [[ -f "data/$ARIA_PRUNED.keydur.bin" ]] && { echo "data/$ARIA_PRUNED exists"; exit 0; }
+    META=$(find "$D" "${ARIA_DIR:-/nfs-stor/xinyue.li/data/aria-midi/deduped}" -maxdepth 3 -name metadata.json 2>/dev/null | tr '\n' ' ' || true)
+    echo "metadata: ${META:-none}"
+    python "$ROOT/scripts/aria_holdout.py" --subset_dir "$D" --heldout "data/$ARIA_FULL" --meta $META \
+        --out "data/${ARIA_PRUNED}_exclude.txt"
+    python preprocess_time_grid.py prep --name "$ARIA_PRUNED" --midi_dir "$D" \
+        --exclude_list "data/${ARIA_PRUNED}_exclude.txt" --jobs "${SLURM_CPUS_PER_TASK:-8}"
+    python -c "import json;d=json.load(open('data/$ARIA_PRUNED.json'));print('$ARIA_PRUNED:',d['pieces'],'pieces',d['hours'],'h, left out',d['excluded_by_list'],'skipped',d['skipped'])"
     ;;
 mt_data)
     JOBS="${SLURM_CPUS_PER_TASK:-8}"
