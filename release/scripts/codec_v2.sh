@@ -72,7 +72,7 @@
 #   MAESTRO_MIDI_ROOT (duet/data/maestro-v3.0.0-midi), ARIA_FILES (150000),
 #   RUN_NAME (rvq_aria_pop909_r2q16d_s4), MIX_FRAC (0.2), DIAG_PIECES (30)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-STAGE="${1:?usage: codec_v2.sh data|data_big|data_pruned|mt_data|mt_train|train|diag|code_stats|ar|ar_check|ar_eval|ar_sample}"
+STAGE="${1:?usage: codec_v2.sh tb|data|data_big|data_pruned|mt_data|mt_train|train|diag|code_stats|ar|ar_check|ar_eval|ar_sample}"
 
 ARIA="aria_colab_r"; POP="pop909_midi_r"; MAE="maestro_val_midi_r"
 ARIA_FULL="aria_full_r"; POPX="pop909_pop1k7_r"; MAET="maestro_train_r"   # data_big
@@ -205,6 +205,10 @@ print(f"{sys.argv[1]}: {d['pieces']} pieces, {d['hours']} h; notes per group (sa
       dict(zip(GROUP_NAMES, (g / g.sum()).round(3).tolist())))
 PY
     done
+    ;;
+tb)  # latest logged scalars of run TB_RUN (default RUN_NAME) matching TB_PAT (default 'val_'), via scripts/tb_last.py
+    python "$ROOT/scripts/tb_last.py" "tb_logs/${TB_RUN:-$RUN_NAME}" "${TB_PAT:-val_}"
+    ls "ckpt/${TB_RUN:-$RUN_NAME}" 2>/dev/null || true
     ;;
 mt_train)
     for c in $MT_TRAIN $MT_VAL; do need "data/$c.track.bin" "run codec_v2.sh mt_data first"; done
