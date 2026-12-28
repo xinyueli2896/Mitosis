@@ -203,7 +203,7 @@ ar)
     mixd=(); for c in $AR_MIX; do mixd+=("data/$c"); done   # (printf with no args would still print one "data/")
     python midi_ar.py train --run_name "$AR_RUN" --codec "$C" --arch "${AR_ARCH:-cp}" --size "${AR_SIZE:-2}" \
         --lr "${AR_LR:-3e-4}" --dropout "${AR_DROPOUT:-0}" --codec_depth "${CODEC_DEPTH:-12}" --data "data/$AR_DATA" \
-        --mix_data "${mixd[@]}" --mix_frac $AR_MIX_FRAC --frames "${AR_FRAMES:-3000}" \
+        --mix_data ${mixd[@]+"${mixd[@]}"} --mix_frac $AR_MIX_FRAC --frames "${AR_FRAMES:-3000}" \
         --batch_size "${AR_BATCH:-8}" --accumulate "${AR_ACCUM:-1}" --max_steps "${AR_STEPS:-120000}" --workers "${WORKERS:-6}" --wandb "${WANDB:-0}"
     ;;
 anim)  # animation of one MAESTRO val window through the codec: CODEC_CKPT (default: best of RUN_NAME), PIECE, START
