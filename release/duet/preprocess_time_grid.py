@@ -79,7 +79,9 @@ def notes_from_midi(midi, pedal=True, extras=False):
 
     With extras, also the key-release duration of each note (ms, u2, same order: the key's own
     note-off, cut at the next strike of that key on that track, never pedal-extended) and the
-    sustain-pedal intervals [(down ms, up ms)] merged over the non-drum tracks.
+    sustain-pedal intervals [(down ms, up ms)] merged over the non-drum tracks, then each note's track
+    (u1: its instrument's index among the MIDI's non-empty instruments, so two tracks with one program
+    stay apart) and every track's own pedal intervals [(down ms, up ms, track)] (u4).
 
     Times come from the MIDI's own tempo map, so they are seconds of
     performance, not beats. With pedal, a note released while its track's
@@ -87,11 +89,12 @@ def notes_from_midi(midi, pedal=True, extras=False):
     the same key on that track is struck again, which is what a recording
     hears. Drums are program 127 and never sustained.
     """
-    out, key_out, pedal_iv, has_pedal = [], [], [], False
+    out, key_out, pedal_iv, has_pedal, track_out, pedal_tr = [], [], [], False, [], []
     end_time = midi.get_end_time()
     for ins in midi.instruments:
         if not ins.notes:
             continue
+        tr = min(len(out), 255)
         program = 127 if ins.is_drum else ins.program
         n = np.array([[x.start, x.end, x.pitch, x.velocity] for x in ins.notes], dtype=np.float64)
         n = n[np.lexsort((n[:, 2], n[:, 0]))]
@@ -101,7 +104,9 @@ def notes_from_midi(midi, pedal=True, extras=False):
             key_end[idx[:-1]] = np.minimum(key_end[idx[:-1]], n[idx[1:], 0])
         key_end = np.minimum(key_end, end_time)
         if not ins.is_drum:
-            pedal_iv += [(d0, min(d1, end_time)) for d0, d1 in _pedal_intervals(ins) if d0 < end_time]
+            own = [(d0, min(d1, end_time)) for d0, d1 in _pedal_intervals(ins) if d0 < end_time]
+            pedal_iv += own
+            pedal_tr += [(d0, d1, tr) for d0, d1 in own]
         if pedal and not ins.is_drum:
             downs = _pedal_intervals(ins)
             has_pedal |= bool(downs)
@@ -124,9 +129,11 @@ def notes_from_midi(midi, pedal=True, extras=False):
         rec['program'] = program
         out.append(rec)
         key_out.append(np.clip(np.rint(key_end * 1000) - on, 1, 65535).astype(np.uint16))
+        track_out.append(np.full(len(n), tr, np.uint8))
     if not out:
         empty = np.zeros(0, NOTE_DTYPE), has_pedal
-        return empty + (np.zeros(0, np.uint16), np.zeros((0, 2), np.uint32)) if extras else empty
+        return empty + (np.zeros(0, np.uint16), np.zeros((0, 2), np.uint32), np.zeros(0, np.uint8),
+                        np.zeros((0, 3), np.uint32)) if extras else empty
     notes = np.concatenate(out)
     order = np.argsort(notes['onset_ms'], kind='stable')
     if not extras:
@@ -139,18 +146,22 @@ def notes_from_midi(midi, pedal=True, extras=False):
         else:
             merged.append([d0, d1])
     pedal_ms = np.rint(np.array(merged, np.float64).reshape(-1, 2) * 1000).astype(np.uint32)
-    return notes[order], has_pedal, np.concatenate(key_out)[order], pedal_ms
+    ptr = np.array(pedal_tr, np.float64).reshape(-1, 3)
+    ptr[:, :2] = np.rint(ptr[:, :2] * 1000)
+    return (notes[order], has_pedal, np.concatenate(key_out)[order], pedal_ms, np.concatenate(track_out)[order],
+            ptr.astype(np.uint32))
 
 
 def _piece(path, pedal, drop_tracks=()):
-    """(notes, length_ms, shift, has_pedal, n velocities, key-release durations, pedal intervals ms).
+    """(notes, length_ms, shift, has_pedal, n velocities, key-release durations, pedal intervals ms,
+    track per note, per-track pedal intervals [(down, up, track)]).
     Instruments whose name (case-insensitive) is in drop_tracks are left out, e.g. Pop1K7's rendered chord track."""
     import pretty_midi
     try:
         midi = pretty_midi.PrettyMIDI(path)
         if drop_tracks:
             midi.instruments = [m for m in midi.instruments if m.name.strip().lower() not in drop_tracks]
-        notes, has_pedal, key_dur, pedal_ms = notes_from_midi(midi, pedal, extras=True)
+        notes, has_pedal, key_dur, pedal_ms, track, pedal_track = notes_from_midi(midi, pedal, extras=True)
     except Exception:
         return None
     if len(notes) == 0:
@@ -158,7 +169,7 @@ def _piece(path, pedal, drop_tracks=()):
     pitched = notes['pitch'][notes['program'] != 127]
     shift = (-int(pitched.min()), 127 - int(pitched.max())) if len(pitched) else (0, 0)
     length_ms = int((notes['onset_ms'].astype(np.int64) + notes['dur_ms']).max())
-    return notes, length_ms, shift, has_pedal, len(np.unique(notes['velocity'])), key_dur, pedal_ms
+    return notes, length_ms, shift, has_pedal, len(np.unique(notes['velocity'])), key_dur, pedal_ms, track, pedal_track
 
 
 # ---------------------------------------------------------------- corpus files
@@ -178,6 +189,12 @@ class Corpus:
             self.key_dur = np.memmap(prefix + '.keydur.bin', dtype=np.uint16, mode='r')
             zp = np.load(prefix + '.pedal.npz')
             self.p_start, self.p_count, self.pedal_ms = zp['start'], zp['count'], zp['pedal_ms']
+        # track sidecars (corpora built since tracks were kept): the track of each note, per-track pedal
+        self.has_tracks = os.path.isfile(prefix + '.track.bin') and os.path.isfile(prefix + '.pedaltrack.npz')
+        if self.has_tracks:
+            self.track_id = np.memmap(prefix + '.track.bin', dtype=np.uint8, mode='r')
+            zt = np.load(prefix + '.pedaltrack.npz')
+            self.pt_start, self.pt_count, self.pedal_tr = zt['start'], zt['count'], zt['pedal_ms']
 
     def __len__(self):
         return len(self.count)
@@ -193,19 +210,37 @@ class Corpus:
         """Sustain-pedal intervals [(down ms, up ms)] of piece i."""
         return self.pedal_ms[self.p_start[i]:self.p_start[i] + self.p_count[i]]
 
+    def tracks(self, i):
+        """Track index of piece i's notes, same order as piece(i)."""
+        return self.track_id[self.start[i]:self.start[i] + self.count[i]]
+
+    def pedal_tracks(self, i):
+        """Per-track sustain-pedal intervals [(down ms, up ms, track)] of piece i."""
+        return self.pedal_tr[self.pt_start[i]:self.pt_start[i] + self.pt_count[i]]
+
 
 def write_corpus(prefix, items):
     """items: iterable of (source, path, piece tuple). Returns the summary dict.
 
     A 7-tuple piece (with key-release durations and pedal intervals) also writes the .keydur.bin
-    and .pedal.npz sidecars; 5-tuples (older corpora) write none."""
+    and .pedal.npz sidecars; a 9-tuple (plus tracks and per-track pedal) also .track.bin and
+    .pedaltrack.npz; 5-tuples (older corpora) write none."""
     start, count, length_ms, shift, pedal, nvel, names = [], [], [], [], [], [], []
-    p_start, p_count, p_iv, extras = [], [], [], None
-    n = n_iv = 0
-    with open(prefix + '.notes.bin', 'wb') as f, open(prefix + '.keydur.bin.tmp', 'wb') as fk:
+    p_start, p_count, p_iv, extras, tracks = [], [], [], None, None
+    t_start, t_count, t_iv = [], [], []
+    n = n_iv = n_tv = 0
+    with open(prefix + '.notes.bin', 'wb') as f, open(prefix + '.keydur.bin.tmp', 'wb') as fk, \
+            open(prefix + '.track.bin.tmp', 'wb') as ft:
         for source, path, piece in items:
             notes, ln, sh, hp, nv = piece[:5]
-            extras = len(piece) == 7 if extras is None else extras and len(piece) == 7
+            extras = len(piece) >= 7 if extras is None else extras and len(piece) >= 7
+            tracks = len(piece) == 9 if tracks is None else tracks and len(piece) == 9
+            if tracks:
+                ft.write(np.asarray(piece[7], np.uint8).tobytes())
+                t_start.append(n_tv)
+                t_count.append(len(piece[8]))
+                t_iv.append(np.asarray(piece[8], np.uint32).reshape(-1, 3))
+                n_tv += len(piece[8])
             if extras:
                 fk.write(np.asarray(piece[5], np.uint16).tobytes())
                 p_start.append(n_iv)
@@ -230,6 +265,12 @@ def write_corpus(prefix, items):
                  pedal_ms=np.concatenate(p_iv) if p_iv else np.zeros((0, 2), np.uint32))
     else:
         os.remove(prefix + '.keydur.bin.tmp')
+    if tracks:
+        os.replace(prefix + '.track.bin.tmp', prefix + '.track.bin')
+        np.savez(prefix + '.pedaltrack.npz', start=np.array(t_start, np.int64), count=np.array(t_count, np.int64),
+                 pedal_ms=np.concatenate(t_iv) if t_iv else np.zeros((0, 3), np.uint32))
+    else:
+        os.remove(prefix + '.track.bin.tmp')
     with open(prefix + '.txt', 'w') as f:
         for i, (s, p) in enumerate(names):
             f.write(f'{i}\t{s}\t{p}\n')
@@ -443,7 +484,9 @@ def subset_corpus(src, dst, pieces, seed=0):
     z = np.load(src + '.pieces.npz')
     items = ((names[i][0], names[i][1], (np.asarray(c.piece(i)), int(c.length_ms[i]), z['shift'][i],
                                          bool(c.has_pedal[i]), int(c.n_velocities[i]))
-              + ((np.asarray(c.key_release(i)), np.asarray(c.pedal(i))) if c.has_release else ())) for i in ids)
+              + ((np.asarray(c.key_release(i)), np.asarray(c.pedal(i))) if c.has_release else ())
+              + ((np.asarray(c.tracks(i)), np.asarray(c.pedal_tracks(i))) if c.has_release and c.has_tracks else ()))
+             for i in ids)
     res = write_corpus(dst, items)
     res['subset_of'], res['seed'] = os.path.basename(src), seed
     with open(dst + '.json', 'w') as f:
