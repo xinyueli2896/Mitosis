@@ -21,7 +21,8 @@ import argparse, json, math, os
 import numpy as np
 import torch
 
-from midi_rvq import CODEC_MS, LOW, N_KEYS, decode_probs, encode_piece, load, note_f1, notes_to_roll_v2
+from midi_rvq import (CODEC_MS, LOW, N_KEYS, decode_probs, decode_probs_joint, encode_piece, encode_piece_joint, load,
+                      note_f1, notes_to_roll_v2)
 
 
 
@@ -62,10 +63,13 @@ def encode(model, path, device, depth=0):
                format=np.array('tutti-v2' if coded else 'tutti-v1'))
     if not coded:  # instrument-agnostic codec: the programs travel as side information
         out.update(programs=np.array([t[0] for t in tracks], np.int16), is_drum=np.array([t[1] for t in tracks]))
+    joint = getattr(model, 'enc_cross', None) is not None  # joint codec: all tracks encoded together
+    if joint and tracks:
+        all_codes = encode_piece_joint(model, [_roller(t) for t in tracks], [t[0] for t in tracks], n_frames, device)
     for k, tr in enumerate(tracks):
         roll = _roller(tr)(0, -(-n_frames // st) * st)
-        out[f'codes_{k}'] = encode_piece(model, _roller(tr), n_frames, device,
-                                         program=tr[0] if coded else None)[:, :depth]
+        out[f'codes_{k}'] = (all_codes[k] if joint else
+                             encode_piece(model, _roller(tr), n_frames, device, program=tr[0] if coded else None))[:, :depth]
         # active code frames: any key or pedal row is down, or an onset/offset peak lies in the frame
         busy = (roll[2] > 0).any(0) | (roll[0] > 0).any(0) | (roll[1] > 0).any(0)
         out[f'active_{k}'] = busy.reshape(-1, st).any(1)
@@ -76,6 +80,9 @@ def decode(model, z, device):
     """[(program, is_drum, name, [(onset s, end s, pitch, velocity)])] from .npz contents z. A tutti-v2 file's
     programs are read from the codes."""
     st, sec, res = int(z['stride']), CODEC_MS / 1000, []
+    joint = getattr(model, 'dec_cross', None) is not None and int(z['n_tracks']) > 0
+    if joint:  # all tracks decoded together, through the cross-track decoder
+        joint_probs = decode_probs_joint(model, np.stack([z[f'codes_{k}'] for k in range(int(z['n_tracks']))]), device)
     for k in range(int(z['n_tracks'])):
         codes = z[f'codes_{k}']
         if 'programs' in z:
@@ -85,7 +92,7 @@ def decode(model, z, device):
                 pr = model.program_logits(torch.from_numpy(codes.astype(np.int64))[None].to(device))[0].argmax(-1)
             act = torch.from_numpy(z[f'active_{k}']).to(device)
             prog = int(torch.mode(pr[act] if act.any() else pr).values)
-        probs = decode_probs(model, codes, device)
+        probs = joint_probs[k] if joint else decode_probs(model, codes, device)
         mask = np.repeat(z[f'active_{k}'], st)[:probs[0].shape[1]]
         probs = tuple(np.where(mask, p, 0) for p in probs)
         notes = [(t0 * sec, t1 * sec, kk + LOW, v) for t0, t1, kk, v in model.readout(probs) if kk < N_KEYS]

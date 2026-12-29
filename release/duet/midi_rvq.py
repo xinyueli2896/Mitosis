@@ -293,11 +293,14 @@ class RollDataset(IterableDataset):
     """Random windows of a note corpus as [B, 3, 88, T] rolls (train: stretch and pitch shift)."""
 
     def __init__(self, prefix, n_frames, batch_size, split='train', stretch=0.1, max_shift=5, keep_drums=False,
-                 split_ratio=10, seed=None, version=1, per_track=False):
+                 split_ratio=10, seed=None, version=1, per_track=False, max_tracks=0):
         self.prefix, self.T, self.B, self.split, self.version = prefix, n_frames, batch_size, split, version
         # per_track: each window is ONE track of a piece (its notes and its own pedal), a v2 roll, and
         # batches are (rolls, instrument group of each window) for per-group validation
         self.per_track = per_track
+        # max_tracks > 0 (with per_track): joint windows, every track of a piece window (up to max_tracks, the
+        # busiest first), batches (rolls [B, K, 4, 89, T], groups [B, K], programs [B, K], mask [B, K])
+        self.K = max_tracks
         if per_track and (version != 2 or not os.path.isfile(prefix + '.track.bin')):
             raise SystemExit(f'{prefix}: --per_track needs roll v2 and a corpus built with tracks (prep again)')
         if version >= 2 and not os.path.isfile(prefix + '.keydur.bin'):
@@ -346,13 +349,47 @@ class RollDataset(IterableDataset):
         roll = notes_to_roll_v2(notes, kd, ped, s0, self.T, a, sh, keep_drums=drums)
         return roll, int(program_group(notes['program'][:1])[0]), int(notes['program'][0])
 
+    def set_window(self, sid, rng):
+        """(rolls [K, 4, 89, T], groups [K], programs [K], mask [K]) of one window of piece sid: each track
+        that sounds in it, alone with its own pedal, all transposed by the same shift (drums never)."""
+        if self.corpus is None:
+            self.corpus = Corpus(self.prefix)
+        c, K = self.corpus, self.K
+        notes, tr = c.piece(sid), np.asarray(c.tracks(sid))
+        kd_all, pt = np.asarray(c.key_release(sid)), np.asarray(c.pedal_tracks(sid))
+        a = rng.uniform(1 - self.stretch, 1 + self.stretch) if self.stretch else 1.0
+        on = notes['onset_ms'].astype(np.float64) * a
+        end = on + notes['dur_ms'].astype(np.float64) * a
+        span = self.T * CODEC_MS
+        for _ in range(8):  # a window with at least one sounding track
+            s0 = round(rng.uniform(0, max(0.0, c.length_ms[sid] * a - span)) / CODEC_MS) * CODEC_MS
+            inwin = (end > s0) & (on < s0 + span)
+            if inwin.any():
+                break
+        ks, cnt = np.unique(tr[inwin], return_counts=True)
+        ks = ks[np.argsort(-cnt, kind='stable')][:K]
+        sh = int(rng.integers(-self.max_shift, self.max_shift + 1)) if self.max_shift else 0
+        rolls = np.zeros((K, CH_V2, ROWS_V2, self.T), np.float32)
+        groups, progs, mask = np.full(K, -1), np.zeros(K, np.int64), np.zeros(K, bool)
+        for j, k in enumerate(sorted(ks)):
+            m = tr == k
+            prog = int(notes['program'][m][0])
+            drums = prog == 127
+            ped = pt[pt[:, 2] == k, :2] if len(pt) else np.zeros((0, 2), np.uint32)
+            rolls[j] = notes_to_roll_v2(notes[m], kd_all[m], ped, s0, self.T, a, 0 if drums else sh, keep_drums=drums)
+            groups[j], progs[j], mask[j] = int(program_group([prog])[0]), prog, True
+        return rolls, groups, progs, mask
+
     def __iter__(self):
         rng = np.random.default_rng(self.seed)
         while True:
             order = rng.permutation(self.valid)
             order = np.resize(order, -(-len(order) // self.B) * self.B)  # a short split still fills batches
             for i in range(0, len(order), self.B):
-                if self.per_track:
+                if self.per_track and self.K:
+                    w = [self.set_window(sid, rng) for sid in order[i:i + self.B]]
+                    yield tuple(torch.from_numpy(np.stack([x[j] for x in w])) for j in range(4))
+                elif self.per_track:
                     w = [self.track_window(sid, rng) for sid in order[i:i + self.B]]
                     yield (torch.from_numpy(np.stack([r for r, _, _ in w])), torch.tensor([g for _, g, _ in w]),
                            torch.tensor([p for _, _, p in w]))
@@ -580,6 +617,27 @@ class LatentPrior(nn.Module):
         return F.mse_loss(pred.float(), tgt) / tgt.var(dim=(0, 2)).mean().clamp(min=1e-6)
 
 
+class CrossTrack(nn.Module):
+    """Attention across the tracks of a piece at every code frame (a set: any number of tracks, any order),
+    as a gated residual: tanh(gate) starts at 0, so a codec fine-tuned with it starts as the per-track codec."""
+
+    def __init__(self, dim, n_layers, heads=4):
+        super().__init__()
+        layer = nn.TransformerEncoderLayer(dim, heads, 4 * dim, dropout=0.0, batch_first=True, norm_first=True)
+        self.net = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
+        self.gate = nn.Parameter(torch.zeros(()))
+
+    def forward(self, z, mask):
+        """z [B * K, D, T] (K track slots per piece), mask [B, K] True for real tracks -> z, same shape."""
+        B, K = mask.shape
+        _, D, T = z.shape
+        h = z.reshape(B, K, D, T).permute(0, 3, 1, 2).reshape(B * T, K, D)
+        pad = (~mask).repeat_interleave(T, dim=0)
+        h = self.net(h, src_key_padding_mask=pad)
+        h = h.reshape(B, T, K, D).permute(0, 2, 3, 1).reshape(B * K, D, T)
+        return z + torch.tanh(self.gate) * h
+
+
 class MidiRVQ(L.LightningModule):
     """roll_version 1: [3, 88, T] rolls (onset, pedal-extended frame, velocity).
     roll_version 2: [4, 89, T] rolls (soft onset, soft offset, key-down frame, velocity; row 88 the pedal).
@@ -588,7 +646,7 @@ class MidiRVQ(L.LightningModule):
 
     def __init__(self, n_q=4, n_codes=1024, dim=128, d=512, n_res=8, n_attn=4, lr=3e-4, total_steps=200000,
                  onset_pos_weight=10.0, commit_weight=0.25, stride=1, q_dropout=0.0, min_q=None, roll_version=1,
-                 prior_weight=0.0, prior_warmup=1000, n_programs=0, program_weight=0.1):
+                 prior_weight=0.0, prior_warmup=1000, n_programs=0, program_weight=0.1, cross_layers=0):
         super().__init__()
         self.save_hyperparameters()
         self.stride = stride  # roll frames per code frame (1: a code frame every 20 ms)
@@ -609,6 +667,10 @@ class MidiRVQ(L.LightningModule):
             self.prog_head = nn.Linear(dim, n_programs)
         else:
             self.prog_emb = self.prog_head = None
+        # cross_layers > 0: joint multitrack codec. Batches are whole-piece windows of K track slots; the
+        # encoder's latents (before RVQ) and the decoder's input (after) attend across the piece's tracks.
+        self.enc_cross = CrossTrack(dim, cross_layers) if cross_layers else None
+        self.dec_cross = CrossTrack(dim, cross_layers) if cross_layers else None
 
     def _latent(self, roll, program=None):
         z = self.enc(roll.flatten(1, 2))
@@ -667,10 +729,39 @@ class MidiRVQ(L.LightningModule):
         q, codes, commit = self.rvq(self._latent(roll, program))
         return self._heads(self.dec(q)), codes, commit
 
-    def losses(self, roll, program=None):
-        z = self._latent(roll, program)
-        q, codes, commit = self.rvq(z)
-        heads = self._heads(self.dec(q))
+    def joint(self, roll, program, mask):
+        """Set-mode forward. roll [B, K, C, rows, T], program [B, K], mask [B, K] -> (z, q, codes, commit, heads)
+        on the real tracks only, [N, ...] with N = mask.sum() (rows in mask order)."""
+        B, K = mask.shape
+        flat = mask.reshape(-1)
+        z = self._latent(roll.flatten(0, 1), program.reshape(-1))
+        if self.enc_cross is not None:
+            z = self.enc_cross(z, mask)
+        zv = z[flat]
+        qv, codes, commit = self.rvq(zv)
+        q = zv.new_zeros(z.shape)
+        q[flat] = qv
+        if self.dec_cross is not None:
+            q = self.dec_cross(q, mask)
+        return zv, qv, codes, commit, self._heads(self.dec(q[flat]))
+
+    def decode_joint(self, codes, mask):
+        """codes [N, T, n] of a piece's N = mask.sum() real tracks (mask [1, K]) -> decode outputs per track."""
+        qv = self.rvq.decode_codes(codes)
+        q = qv.new_zeros((mask.numel(),) + qv.shape[1:])
+        q[mask.reshape(-1)] = qv
+        if self.dec_cross is not None:
+            q = self.dec_cross(q, mask)
+        return self._probs(self._heads(self.dec(q[mask.reshape(-1)])))
+
+    def losses(self, roll, program=None, mask=None):
+        if mask is not None:  # joint multitrack windows
+            z, q, codes, commit, heads = self.joint(roll, program, mask)
+            roll, program = roll.flatten(0, 1)[mask.reshape(-1)], program.reshape(-1)[mask.reshape(-1)]
+        else:
+            z = self._latent(roll, program)
+            q, codes, commit = self.rvq(z)
+            heads = self._heads(self.dec(q))
         l_prog = None
         if self.prog_head is not None:
             logits = self.prog_head(q.transpose(1, 2))  # [B, T', n_programs]
@@ -712,10 +803,10 @@ class MidiRVQ(L.LightningModule):
         return loss, parts, heads, codes
 
     def training_step(self, roll, i):
-        program = None
-        if isinstance(roll, (tuple, list)):  # per-track windows: (rolls, groups, programs)
-            roll, program = roll[0], roll[2]
-        loss, parts, _, _ = self.losses(roll, program)
+        program = mask = None
+        if isinstance(roll, (tuple, list)):  # per-track windows: (rolls, groups, programs[, mask])
+            roll, program, mask = roll[0], roll[2], (roll[3] if len(roll) > 3 else None)
+        loss, parts, _, _ = self.losses(roll, program, mask)
         self.log('train_loss', loss, prog_bar=True)
         for k, v in parts.items():
             self.log(f'train/{k}', v)
@@ -763,11 +854,19 @@ class MidiRVQ(L.LightningModule):
                     log(*self._f1s_groups(roll, self._probs(heads_n)), f'_q{n}')
 
     def validation_step(self, roll, i):
-        groups = program = None
-        if isinstance(roll, (tuple, list)):  # per-track windows: (rolls, groups, programs)
-            roll, groups, program = roll
+        groups = program = mask = None
+        if isinstance(roll, (tuple, list)):  # per-track windows: (rolls, groups, programs[, mask])
+            mask = roll[3] if len(roll) > 3 else None
+            roll, groups, program = roll[:3]
+        loss, parts, heads, codes = self.losses(roll, program, mask)
+        if mask is not None:  # joint windows: score the real tracks, as flat [N, ...] like losses does
+            flat = mask.reshape(-1)
+            roll, groups, program = roll.flatten(0, 1)[flat], groups.reshape(-1)[flat], program.reshape(-1)[flat]
+            self._val_mask = mask
+        else:
+            self._val_mask = None
+        if groups is not None:
             groups = groups.cpu().numpy()
-        loss, parts, heads, codes = self.losses(roll, program)
         if self.prog_head is not None:  # program read back from the codes: frame accuracy and piece vote, by depth
             for n in sorted({1, 4, 8, codes.shape[-1]}):
                 if n <= codes.shape[-1]:
@@ -793,7 +892,7 @@ class MidiRVQ(L.LightningModule):
             per_group(f, '')
             for n in (8, 12):
                 if n < codes.shape[-1] and self.hparams.get('q_dropout', 0) > 0:
-                    fn = self._f1s(roll, self.decode(codes[..., :n]))
+                    fn = self._f1s(roll, self._decode_val(codes[..., :n]))
                     self.log(f'val_note_f1_q{n}', float(fn[:, 0].mean()), sync_dist=True)
                     per_group(fn, f'_q{n}')
         self.log('val_note_f1', float(f[:, 0].mean()), sync_dist=True)
@@ -803,9 +902,14 @@ class MidiRVQ(L.LightningModule):
             self.log(f'val_codes_used_q{q}', float(codes[..., q].unique().numel()), sync_dist=True)
         if self.hparams.get('q_dropout', 0) > 0 and not (groups is not None and self.rvq.min_q in (8, 12)):
             n = self.rvq.min_q  # the shallowest prefix the codec was trained to decode
-            self.log(f'val_note_f1_q{n}', float(self._f1s(roll, self.decode(codes[..., :n]))[:, 0].mean()),
+            self.log(f'val_note_f1_q{n}', float(self._f1s(roll, self._decode_val(codes[..., :n]))[:, 0].mean()),
                      sync_dist=True)
         return loss
+
+    def _decode_val(self, codes):
+        """decode for validation: joint windows decode all of a batch's tracks together (cross-track decoder)."""
+        m = getattr(self, '_val_mask', None)
+        return self.decode(codes) if m is None else self.decode_joint(codes, m)
 
     def configure_optimizers(self):
         opt = torch.optim.AdamW([p for p in self.parameters() if p.requires_grad], lr=self.hparams.lr, weight_decay=0.01)
@@ -836,6 +940,49 @@ def encode_piece(model, notes, n_frames, device, window=1000, context=100, progr
         e = min(s + window, n_pad)
         out[s // st:e // st] = codes[(s - a) // st:(e - a) // st]
     return out
+
+
+@torch.no_grad()
+def encode_piece_joint(model, rollers, programs, n_frames, device, window=1000, context=100):
+    """Joint codec: codes [N, ceil(n_frames / stride), n_q] of a piece's N tracks, encoded together in windows
+    (rollers: one (start_ms, n_frames) -> roll function per track; programs: their programs)."""
+    st, N = model.stride, len(rollers)
+    window, context = -(-window // st) * st, -(-context // st) * st
+    n_pad = -(-n_frames // st) * st
+    out = np.zeros((N, n_pad // st, model.hparams.n_q), np.int16)
+    mask = torch.ones(1, N, dtype=torch.bool, device=device)
+    prog = torch.as_tensor(programs, device=device).reshape(1, N)
+    for s in range(0, n_pad, window):
+        a, b = max(0, s - context), min(n_pad, s + window + context)
+        roll = torch.from_numpy(np.stack([r(a * CODEC_MS, b - a) for r in rollers]))[None].to(device)
+        z = model._latent(roll.flatten(0, 1), prog.reshape(-1))
+        if model.enc_cross is not None:
+            z = model.enc_cross(z, mask)
+        codes = model.rvq(z)[1].cpu().numpy()
+        e = min(s + window, n_pad)
+        out[:, s // st:e // st] = codes[:, (s - a) // st:(e - a) // st]
+    return out
+
+
+@torch.no_grad()
+def decode_probs_joint(model, codes, device, window=1000, context=100):
+    """Joint codec: decode outputs per track, a list of N tuples [rows, T * stride], from codes [N, T, n]."""
+    st = model.stride
+    window, context = max(1, window // st), -(-context // st)
+    N, T = codes.shape[:2]
+    mask = torch.ones(1, N, dtype=torch.bool, device=device)
+    out = None
+    for s in range(0, T, window):
+        a, b = max(0, s - context), min(T, s + window + context)
+        res = model.decode_joint(torch.from_numpy(np.asarray(codes[:, a:b], np.int64)).to(device), mask)
+        if out is None:
+            out = [[np.zeros((x.shape[1], T * st), np.float32 if x.is_floating_point() else np.int64) for x in res]
+                   for _ in range(N)]
+        e = min(s + window, T)
+        for k in range(N):
+            for o, t in zip(out[k], res):
+                o[:, s * st:e * st] = t[k, :, (s - a) * st:(e - a) * st].float().cpu().numpy()
+    return [tuple(o) for o in out]
 
 
 @torch.no_grad()
@@ -893,13 +1040,16 @@ def train(args):
                     lr=args.lr, total_steps=args.max_steps, stride=args.stride, q_dropout=args.q_dropout,
                     min_q=args.min_q, roll_version=v, prior_weight=args.prior_weight,
                     n_programs=128 if getattr(args, 'program_codes', 0) else 0,
-                    program_weight=getattr(args, 'program_weight', 0.1))
+                    program_weight=getattr(args, 'program_weight', 0.1),
+                    cross_layers=getattr(args, 'cross_layers', 0))
+    if model.enc_cross is not None and not (getattr(args, 'max_tracks', 0) and model.prog_emb is not None):
+        raise SystemExit('--cross_layers needs --max_tracks K and --program_codes 1 (with --per_track 1)')
     if model.prog_emb is not None and not getattr(args, 'per_track', 0):
         raise SystemExit('--program_codes needs --per_track 1')
     if args.init_ckpt:  # fine-tune: weights (codebooks included) from another run, fresh optimizer and schedule
         sd = torch.load(args.init_ckpt, map_location='cpu', weights_only=False)['state_dict']
         missing, unexpected = model.load_state_dict(sd, strict=False)
-        if unexpected or any(not k.startswith(('prior.', 'prog_')) for k in missing):
+        if unexpected or any(not k.startswith(('prior.', 'prog_', 'enc_cross.', 'dec_cross.')) for k in missing):
             raise SystemExit(f'--init_ckpt does not match this model: missing {missing}, unexpected {unexpected}')
         print(f'initialized from {args.init_ckpt}' + (f' (new: {len(missing)} tensors: prior or program)' if missing else ''))
     # with a separate validation corpus the main corpus needs no held-out pieces
@@ -907,15 +1057,17 @@ def train(args):
     if pt and args.mix_data and args.mix_frac > 0:
         raise SystemExit('--per_track does not mix corpora yet')
     tr = RollDataset(args.data, args.frames, args.batch_size, split='all' if args.val_data else 'train',
-                     stretch=args.stretch, version=v, per_track=pt)
+                     stretch=args.stretch, version=v, per_track=pt, max_tracks=getattr(args, 'max_tracks', 0))
     if args.mix_data and args.mix_frac > 0:
         # the mixed corpus is training data in full (split 'all'); validate on a separate corpus
         tr = MixedRollDataset(tr, RollDataset(args.mix_data, args.frames, args.batch_size, split='all',
                                               stretch=args.stretch, version=v), args.mix_frac)
         print(f'training windows: {1 - args.mix_frac:.0%} {args.data}, {args.mix_frac:.0%} {args.mix_data}')
-    va = (RollDataset(args.val_data, args.frames, args.batch_size, split='all', seed=0, version=v, per_track=pt)
+    K = getattr(args, 'max_tracks', 0)
+    va = (RollDataset(args.val_data, args.frames, args.batch_size, split='all', seed=0, version=v, per_track=pt,
+                      max_tracks=K)
           if args.val_data else RollDataset(args.data, args.frames, args.batch_size, split='val', seed=0, version=v,
-                                            per_track=pt))
+                                            per_track=pt, max_tracks=K))
     ckpt = L.callbacks.ModelCheckpoint(monitor='val_note_f1', mode='max', save_top_k=3, save_last=True,
                                        enable_version_counter=False, dirpath=f'ckpt/{name}',
                                        filename=name + '.{step}.{val_note_f1:.4f}')
@@ -1128,6 +1280,10 @@ def main():
                    help='1 (with --per_track): the codes also represent the track\'s program (embedding into the '
                         'latent, program head on the quantized latent)')
     t.add_argument('--program_weight', type=float, default=0.1)
+    t.add_argument('--max_tracks', type=int, default=0,
+                   help='K > 0 (with --per_track 1): joint windows of up to K tracks of one piece window')
+    t.add_argument('--cross_layers', type=int, default=0,
+                   help='attention layers across tracks before and after RVQ (joint codec; needs --max_tracks)')
     t.add_argument('--per_track', type=int, default=0,
                    help='1: train on single-track windows (roll v2, one track and its own pedal per window), '
                         'logging val note F1 per instrument group; needs a corpus built with tracks')
