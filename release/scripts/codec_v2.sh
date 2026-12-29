@@ -72,7 +72,7 @@
 #   MAESTRO_MIDI_ROOT (duet/data/maestro-v3.0.0-midi), ARIA_FILES (150000),
 #   RUN_NAME (rvq_aria_pop909_r2q16d_s4), MIX_FRAC (0.2), DIAG_PIECES (30)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-STAGE="${1:?usage: codec_v2.sh tb|mt_listen|data|data_big|data_pruned|mt_data|mt_train|train|diag|code_stats|ar|ar_check|ar_eval|ar_sample}"
+STAGE="${1:?usage: codec_v2.sh tb|tutti_rt|mt_listen|data|data_big|data_pruned|mt_data|mt_train|train|diag|code_stats|ar|ar_check|ar_eval|ar_sample}"
 
 ARIA="aria_colab_r"; POP="pop909_midi_r"; MAE="maestro_val_midi_r"
 ARIA_FULL="aria_full_r"; POPX="pop909_pop1k7_r"; MAET="maestro_train_r"   # data_big
@@ -218,6 +218,26 @@ mt_listen)  # multitrack round trip of MT_N (8) GigaMIDI val pieces with >= 3 tr
     for depth in ${MT_DEPTHS:-8 16}; do
         python midi_rvq.py mt_listen --ckpt "$C" --data "data/$MT_VAL" --out "temp/mt_listen/${R}_q$depth" \
             --n "${MT_N:-8}" --seconds "${MT_SECONDS:-60}" --depth "$depth"
+    done
+    ;;
+tutti_rt)  # whole-piece round trip with tutti_codec.py: the first MT_N (8) GigaMIDI val files with >= 3 tracks
+           # -> temp/tutti_rt/<run>_q<depth>/<file>{.tutti.npz,_recon.mid,.json} (MIDI back with every track and program)
+    R="${RUN_NAME/#rvq_aria_pop909_r2q16d_s4/rvq_mt_track_q16}"
+    C=${CODEC_CKPT:-$(best_ckpt "$R")}; [[ -n "$C" && -f "$C" ]] || { echo "ERROR: no checkpoint for $R" >&2; exit 1; }
+    FILES=$(python - "data/$MT_VAL" "${MT_N:-8}" <<'PY'
+import sys, numpy as np
+from preprocess_time_grid import Corpus
+c, n = Corpus(sys.argv[1]), int(sys.argv[2])
+paths = [l.rstrip('\n').split('\t', 2)[2] for l in open(sys.argv[1] + '.txt')]
+ids = [i for i in np.random.default_rng(0).permutation(len(c)) if len(np.unique(c.tracks(i))) >= 3][:n]
+print(' '.join(paths[i] for i in ids))
+PY
+)
+    for depth in ${MT_DEPTHS:-8 16}; do
+        for f in $FILES; do
+            python tutti_codec.py roundtrip "$f" "temp/tutti_rt/${R}_q$depth" --ckpt "$C" --depth "$depth" \
+                | python -c "import json,sys;d=json.load(sys.stdin);print(d['src'].rsplit('/',1)[-1],'q%d'%d['depth'],'%.0f bit/s'%d['bitrate_bps'],' '.join('%d:%.3f'%(t['program'],t['f1']) for t in d['tracks']))"
+        done
     done
     ;;
 mt_train)
