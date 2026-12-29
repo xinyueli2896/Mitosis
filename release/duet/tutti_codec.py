@@ -2,8 +2,10 @@
 
 Every track is encoded alone by the per-track codec (a roll v2 MidiRVQ checkpoint, e.g.
 ckpt/rvq_mt_track_q16), so a piece with any number of instruments becomes one code stream per
-track. The instrument is side information in the file header, exact and one byte per track, as
-an audio codec's stream carries its channel count; the codes themselves are instrument-agnostic.
+track. With a program-coding checkpoint (trained with --program_codes 1, file format tutti-v2)
+the codes also represent each track's instrument: decode reads the program back from the codes
+(majority vote of the program head over the track's active frames) and the file stores no program.
+An older instrument-agnostic codec (format tutti-v1) keeps the programs in the file header.
 
   python tutti_codec.py encode in.mid out.tutti.npz --ckpt <codec.ckpt> [--depth 8]
   python tutti_codec.py decode in.tutti.npz out.mid [--ckpt <codec.ckpt>]
@@ -11,8 +13,8 @@ an audio codec's stream carries its channel count; the codes themselves are inst
 
 File layout (numpy .npz): codes_<k> int16 [T, depth] and active_<k> bool [T] per track k (a frame is
 active when the track sounds or its pedal moves in it; inactive frames decode to silence and are not
-counted in the bitrate), programs, is_drum, names, n_frames (20 ms roll frames), depth, n_codes,
-stride, codec (checkpoint path), format (tutti-v1).
+counted in the bitrate), n_tracks, n_frames (20 ms roll frames), depth, n_codes, stride, codec
+(checkpoint path), format; tutti-v1 files also hold programs and is_drum.
 """
 import argparse, json, math, os
 
@@ -21,7 +23,6 @@ import torch
 
 from midi_rvq import CODEC_MS, LOW, N_KEYS, decode_probs, encode_piece, load, note_f1, notes_to_roll_v2
 
-FORMAT = 'tutti-v1'
 
 
 def read_tracks(path):
@@ -55,12 +56,16 @@ def encode(model, path, device, depth=0):
     tracks, length = read_tracks(path)
     n_frames = length // CODEC_MS + 1
     st, depth = model.stride, depth or model.hparams.n_q
-    out = dict(programs=np.array([t[0] for t in tracks], np.int16), is_drum=np.array([t[1] for t in tracks]),
-               names=np.array([t[2] for t in tracks]), n_frames=np.int64(n_frames), depth=np.int64(depth),
-               n_codes=np.int64(model.hparams.n_codes), stride=np.int64(st), format=np.array(FORMAT))
+    coded = model.prog_emb is not None
+    out = dict(n_tracks=np.int64(len(tracks)), n_frames=np.int64(n_frames), depth=np.int64(depth),
+               n_codes=np.int64(model.hparams.n_codes), stride=np.int64(st),
+               format=np.array('tutti-v2' if coded else 'tutti-v1'))
+    if not coded:  # instrument-agnostic codec: the programs travel as side information
+        out.update(programs=np.array([t[0] for t in tracks], np.int16), is_drum=np.array([t[1] for t in tracks]))
     for k, tr in enumerate(tracks):
         roll = _roller(tr)(0, -(-n_frames // st) * st)
-        out[f'codes_{k}'] = encode_piece(model, _roller(tr), n_frames, device)[:, :depth]
+        out[f'codes_{k}'] = encode_piece(model, _roller(tr), n_frames, device,
+                                         program=tr[0] if coded else None)[:, :depth]
         # active code frames: any key or pedal row is down, or an onset/offset peak lies in the frame
         busy = (roll[2] > 0).any(0) | (roll[0] > 0).any(0) | (roll[1] > 0).any(0)
         out[f'active_{k}'] = busy.reshape(-1, st).any(1)
@@ -68,14 +73,23 @@ def encode(model, path, device, depth=0):
 
 
 def decode(model, z, device):
-    """[(program, is_drum, name, [(onset s, end s, pitch, velocity)])] from .npz contents z."""
+    """[(program, is_drum, name, [(onset s, end s, pitch, velocity)])] from .npz contents z. A tutti-v2 file's
+    programs are read from the codes."""
     st, sec, res = int(z['stride']), CODEC_MS / 1000, []
-    for k in range(len(z['programs'])):
-        probs = decode_probs(model, z[f'codes_{k}'], device)
+    for k in range(int(z['n_tracks'])):
+        codes = z[f'codes_{k}']
+        if 'programs' in z:
+            prog = int(z['programs'][k])
+        else:
+            with torch.no_grad():
+                pr = model.program_logits(torch.from_numpy(codes.astype(np.int64))[None].to(device))[0].argmax(-1)
+            act = torch.from_numpy(z[f'active_{k}']).to(device)
+            prog = int(torch.mode(pr[act] if act.any() else pr).values)
+        probs = decode_probs(model, codes, device)
         mask = np.repeat(z[f'active_{k}'], st)[:probs[0].shape[1]]
         probs = tuple(np.where(mask, p, 0) for p in probs)
         notes = [(t0 * sec, t1 * sec, kk + LOW, v) for t0, t1, kk, v in model.readout(probs) if kk < N_KEYS]
-        res.append((int(z['programs'][k]), bool(z['is_drum'][k]), str(z['names'][k]), notes))
+        res.append((prog, prog == 127, '', notes))
     return res
 
 
@@ -93,8 +107,9 @@ def write_midi(tracks, path):
 def bitrate(z):
     """Bits per second over the whole piece: active code frames x depth x log2(codebook size), plus the header."""
     seconds = int(z['n_frames']) * CODEC_MS / 1000
-    active = sum(int(z[f'active_{k}'].sum()) for k in range(len(z['programs'])))
-    return (active * int(z['depth']) * math.log2(int(z['n_codes'])) + 8 * len(z['programs'])) / max(seconds, 1e-9)
+    active = sum(int(z[f'active_{k}'].sum()) for k in range(int(z['n_tracks'])))
+    header = 8 * int(z['n_tracks']) if 'programs' in z else 0
+    return (active * int(z['depth']) * math.log2(int(z['n_codes'])) + header) / max(seconds, 1e-9)
 
 
 def main():
@@ -110,14 +125,14 @@ def main():
         z = dict(np.load(a.src))
         model = load(a.ckpt or str(z['codec']), device)
         write_midi(decode(model, z, device), a.dst)
-        print(f'{a.dst}: {len(z["programs"])} tracks')
+        print(f'{a.dst}: {int(z["n_tracks"])} tracks')
         return
     model = load(a.ckpt, device)
     z = encode(model, a.src, device, a.depth)
     z['codec'] = np.array(a.ckpt)
     if a.stage == 'encode':
         np.savez(a.dst, **z)
-        print(f'{a.dst}: {len(z["programs"])} tracks, {bitrate(z):.0f} bit/s at {int(z["depth"])} codebooks')
+        print(f'{a.dst}: {int(z["n_tracks"])} tracks, {bitrate(z):.0f} bit/s at {int(z["depth"])} codebooks')
         return
     os.makedirs(a.dst, exist_ok=True)
     stem = os.path.join(a.dst, os.path.splitext(os.path.basename(a.src))[0])
@@ -126,13 +141,15 @@ def main():
     write_midi(est, stem + '_recon.mid')
     tracks, _ = read_tracks(a.src)
     rows = []
-    for k, (tr, (_, _, _, notes)) in enumerate(zip(tracks, est)):
+    for k, (tr, (prog_est, _, _, notes)) in enumerate(zip(tracks, est)):
         n_frames = int(z['n_frames'])
         ref = model.reference(_roller(tr)(0, n_frames))
         e = [(round(t0 * 1000 / CODEC_MS), round(t1 * 1000 / CODEC_MS), p - LOW, v) for t0, t1, p, v in notes]
-        rows.append(dict(track=k, program=tr[0], drums=tr[1], name=tr[2], notes=len(ref),
+        rows.append(dict(track=k, program=tr[0], program_decoded=prog_est, drums=tr[1], name=tr[2], notes=len(ref),
                          f1=round(note_f1(ref, e)[2], 4)))
-    summ = dict(src=a.src, depth=int(z['depth']), bitrate_bps=round(bitrate(z), 1), tracks=rows)
+    summ = dict(src=a.src, format=str(z['format']), depth=int(z['depth']), bitrate_bps=round(bitrate(z), 1),
+                program_acc=round(float(np.mean([r['program'] == r['program_decoded'] for r in rows])), 3) if rows else None,
+                tracks=rows)
     json.dump(summ, open(stem + '.json', 'w'), indent=1)
     print(json.dumps(summ, indent=1))
 

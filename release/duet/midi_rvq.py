@@ -344,7 +344,7 @@ class RollDataset(IterableDataset):
         s0 = round(max(0.0, t - rng.uniform(0, self.T * CODEC_MS)) / CODEC_MS) * CODEC_MS
         sh = 0 if drums else (int(rng.integers(-self.max_shift, self.max_shift + 1)) if self.max_shift else 0)
         roll = notes_to_roll_v2(notes, kd, ped, s0, self.T, a, sh, keep_drums=drums)
-        return roll, int(program_group(notes['program'][:1])[0])
+        return roll, int(program_group(notes['program'][:1])[0]), int(notes['program'][0])
 
     def __iter__(self):
         rng = np.random.default_rng(self.seed)
@@ -354,7 +354,8 @@ class RollDataset(IterableDataset):
             for i in range(0, len(order), self.B):
                 if self.per_track:
                     w = [self.track_window(sid, rng) for sid in order[i:i + self.B]]
-                    yield (torch.from_numpy(np.stack([r for r, _ in w])), torch.tensor([g for _, g in w]))
+                    yield (torch.from_numpy(np.stack([r for r, _, _ in w])), torch.tensor([g for _, g, _ in w]),
+                           torch.tensor([p for _, _, p in w]))
                 else:
                     yield torch.from_numpy(np.stack([self.window(sid, rng) for sid in order[i:i + self.B]]))
 
@@ -587,7 +588,7 @@ class MidiRVQ(L.LightningModule):
 
     def __init__(self, n_q=4, n_codes=1024, dim=128, d=512, n_res=8, n_attn=4, lr=3e-4, total_steps=200000,
                  onset_pos_weight=10.0, commit_weight=0.25, stride=1, q_dropout=0.0, min_q=None, roll_version=1,
-                 prior_weight=0.0, prior_warmup=1000):
+                 prior_weight=0.0, prior_warmup=1000, n_programs=0, program_weight=0.1):
         super().__init__()
         self.save_hyperparameters()
         self.stride = stride  # roll frames per code frame (1: a code frame every 20 ms)
@@ -599,10 +600,32 @@ class MidiRVQ(L.LightningModule):
         self.dec = Stack(dim, self.G * self.rows * (self.n_bin + N_VEL), d, n_res, n_attn, up=stride)
         # prior_weight > 0: CRT-style latent prior, weighted relative to the reconstruction loss (see losses)
         self.prior = LatentPrior(dim) if prior_weight > 0 else None
+        # n_programs > 0 (per-track codec): the track's program (127 = drums) is part of what the codes represent.
+        # The encoder adds a program embedding (zero at init, so a fine-tune starts from the old codec) to the
+        # latent before quantization, and a head reads the program back from the quantized latent alone.
+        if n_programs:
+            self.prog_emb = nn.Embedding(n_programs, dim)
+            nn.init.zeros_(self.prog_emb.weight)
+            self.prog_head = nn.Linear(dim, n_programs)
+        else:
+            self.prog_emb = self.prog_head = None
 
-    def encode(self, roll):
-        """roll [B, C, rows, T] -> codes [B, T / stride, n_q] (T a multiple of stride)."""
-        return self.rvq(self.enc(roll.flatten(1, 2)))[1]
+    def _latent(self, roll, program=None):
+        z = self.enc(roll.flatten(1, 2))
+        if self.prog_emb is not None:
+            if program is None:
+                raise ValueError('this codec represents the instrument: pass each track\'s program')
+            z = z + self.prog_emb(torch.as_tensor(program, device=z.device).long().reshape(-1))[:, :, None]
+        return z
+
+    def program_logits(self, codes):
+        """codes [B, T, n] -> program logits [B, T, n_programs] at every code frame, from the codes alone."""
+        return self.prog_head(self.rvq.decode_codes(codes).transpose(1, 2))
+
+    def encode(self, roll, program=None):
+        """roll [B, C, rows, T] -> codes [B, T / stride, n_q] (T a multiple of stride). program [B]: the track's
+        program, needed by a codec with n_programs."""
+        return self.rvq(self._latent(roll, program))[1]
 
     def _heads(self, h):
         """Logits: v1 onset, frame [B, 88, T]; v2 onset, offset, frame [B, 89, T]; then velocity [B, rows, 16, T]."""
@@ -640,18 +663,19 @@ class MidiRVQ(L.LightningModule):
                           for n in roll_v2_to_note_list(roll[j * CH_V2:(j + 1) * CH_V2]))
         return roll_to_note_list(roll) if self.v == 1 else roll_v2_to_note_list(roll)
 
-    def forward(self, roll):
-        z = self.enc(roll.flatten(1, 2))
-        q, codes, commit = self.rvq(z)
+    def forward(self, roll, program=None):
+        q, codes, commit = self.rvq(self._latent(roll, program))
         return self._heads(self.dec(q)), codes, commit
 
-    def losses(self, roll):
-        if self.prior is not None:
-            z = self.enc(roll.flatten(1, 2))
-            q, codes, commit = self.rvq(z)
-            heads = self._heads(self.dec(q))
-        else:
-            heads, codes, commit = self(roll)
+    def losses(self, roll, program=None):
+        z = self._latent(roll, program)
+        q, codes, commit = self.rvq(z)
+        heads = self._heads(self.dec(q))
+        l_prog = None
+        if self.prog_head is not None:
+            logits = self.prog_head(q.transpose(1, 2))  # [B, T', n_programs]
+            tgt = torch.as_tensor(program, device=q.device).long().reshape(-1, 1).expand(-1, logits.shape[1])
+            l_prog = F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), tgt.reshape(-1))
         if self.G > 1:  # targets as G v2 rolls per item, matching the heads' [B * G, ...] layout
             roll = roll.reshape(roll.shape[0] * self.G, CH_V2, self.rows, roll.shape[-1])
         pw = torch.tensor(self.hparams.onset_pos_weight, device=roll.device)
@@ -675,6 +699,9 @@ class MidiRVQ(L.LightningModule):
         parts.update(velocity=l_vel, commit=commit)
         loss = sum(v for k, v in parts.items() if k not in ('velocity', 'commit')) + 0.5 * l_vel \
             + self.hparams.commit_weight * commit
+        if l_prog is not None:
+            parts['program'] = l_prog
+            loss = loss + self.hparams.get('program_weight', 0.1) * l_prog
         if self.prior is not None:
             nmse = LatentPrior.loss(self.prior(z), z)
             # weight = prior_weight x the reconstruction loss's current size (no gradient through it), ramped in
@@ -685,9 +712,10 @@ class MidiRVQ(L.LightningModule):
         return loss, parts, heads, codes
 
     def training_step(self, roll, i):
-        if isinstance(roll, (tuple, list)):  # per-track windows: (rolls, groups)
-            roll = roll[0]
-        loss, parts, _, _ = self.losses(roll)
+        program = None
+        if isinstance(roll, (tuple, list)):  # per-track windows: (rolls, groups, programs)
+            roll, program = roll[0], roll[2]
+        loss, parts, _, _ = self.losses(roll, program)
         self.log('train_loss', loss, prog_bar=True)
         for k, v in parts.items():
             self.log(f'train/{k}', v)
@@ -735,11 +763,18 @@ class MidiRVQ(L.LightningModule):
                     log(*self._f1s_groups(roll, self._probs(heads_n)), f'_q{n}')
 
     def validation_step(self, roll, i):
-        groups = None
-        if isinstance(roll, (tuple, list)):  # per-track windows: (rolls, groups)
-            roll, groups = roll
+        groups = program = None
+        if isinstance(roll, (tuple, list)):  # per-track windows: (rolls, groups, programs)
+            roll, groups, program = roll
             groups = groups.cpu().numpy()
-        loss, parts, heads, codes = self.losses(roll)
+        loss, parts, heads, codes = self.losses(roll, program)
+        if self.prog_head is not None:  # program read back from the codes: frame accuracy and piece vote, by depth
+            for n in sorted({1, 4, 8, codes.shape[-1]}):
+                if n <= codes.shape[-1]:
+                    pr = self.program_logits(codes[..., :n]).argmax(-1)  # [B, T']
+                    self.log(f'val_program_acc_q{n}', (pr == program[:, None]).float().mean(), sync_dist=True)
+                    vote = torch.mode(pr, dim=1).values
+                    self.log(f'val_program_vote_acc_q{n}', (vote == program).float().mean(), sync_dist=True)
         if self.G > 1:
             self.log('val_loss', loss, sync_dist=True)
             self._val_v3(roll, heads, codes)
@@ -782,7 +817,7 @@ class MidiRVQ(L.LightningModule):
 # ---------------------------------------------------------------- whole pieces
 
 @torch.no_grad()
-def encode_piece(model, notes, n_frames, device, window=1000, context=100):
+def encode_piece(model, notes, n_frames, device, window=1000, context=100, program=None):
     """Codes [ceil(n_frames / stride), n_q] for a whole piece (n_frames roll frames of 20 ms), in windows
     with `context` roll frames of real input on each side. `notes` is a piece's note records (v1 codecs)
     or a function (start_ms, n_frames) -> roll, e.g. piece_roller(model, corpus, i) (any codec)."""
@@ -797,7 +832,7 @@ def encode_piece(model, notes, n_frames, device, window=1000, context=100):
     for s in range(0, n_pad, window):
         a, b = max(0, s - context), min(n_pad, s + window + context)
         roll = torch.from_numpy(notes(a * CODEC_MS, b - a))[None].to(device)
-        codes = model.encode(roll)[0].cpu().numpy()
+        codes = (model.encode(roll) if program is None else model.encode(roll, [program]))[0].cpu().numpy()
         e = min(s + window, n_pad)
         out[s // st:e // st] = codes[(s - a) // st:(e - a) // st]
     return out
@@ -856,13 +891,17 @@ def train(args):
     v = args.roll_version
     model = MidiRVQ(n_q=args.n_q, n_codes=args.n_codes, dim=args.dim, d=args.d, n_res=args.n_res, n_attn=args.n_attn,
                     lr=args.lr, total_steps=args.max_steps, stride=args.stride, q_dropout=args.q_dropout,
-                    min_q=args.min_q, roll_version=v, prior_weight=args.prior_weight)
+                    min_q=args.min_q, roll_version=v, prior_weight=args.prior_weight,
+                    n_programs=128 if getattr(args, 'program_codes', 0) else 0,
+                    program_weight=getattr(args, 'program_weight', 0.1))
+    if model.prog_emb is not None and not getattr(args, 'per_track', 0):
+        raise SystemExit('--program_codes needs --per_track 1')
     if args.init_ckpt:  # fine-tune: weights (codebooks included) from another run, fresh optimizer and schedule
         sd = torch.load(args.init_ckpt, map_location='cpu', weights_only=False)['state_dict']
         missing, unexpected = model.load_state_dict(sd, strict=False)
-        if unexpected or any(not k.startswith('prior.') for k in missing):
+        if unexpected or any(not k.startswith(('prior.', 'prog_')) for k in missing):
             raise SystemExit(f'--init_ckpt does not match this model: missing {missing}, unexpected {unexpected}')
-        print(f'initialized from {args.init_ckpt}' + (f' (new: {len(missing)} prior tensors)' if missing else ''))
+        print(f'initialized from {args.init_ckpt}' + (f' (new: {len(missing)} tensors: prior or program)' if missing else ''))
     # with a separate validation corpus the main corpus needs no held-out pieces
     pt = bool(getattr(args, 'per_track', 0))
     if pt and args.mix_data and args.mix_frac > 0:
@@ -977,7 +1016,8 @@ def mt_listen(args):
             ref = model.reference(roller(0, n_frames))
             if not ref:
                 continue
-            codes = encode_piece(model, roller, n_frames, device)[:, :args.depth or None]
+            codes = encode_piece(model, roller, n_frames, device,
+                                 program=prog if model.prog_emb is not None else None)[:, :args.depth or None]
             probs = decode_probs(model, codes, device)
             est = model.readout(probs)
             f1 = note_f1(ref, est)[2]
@@ -1084,6 +1124,10 @@ def main():
     t.add_argument('--n_codes', type=int, default=1024)
     t.add_argument('--stride', type=int, default=1,
                    help='20 ms roll frames per code frame (1, 2, 4, 8, 16); 4 = a code frame every 80 ms')
+    t.add_argument('--program_codes', type=int, default=0,
+                   help='1 (with --per_track): the codes also represent the track\'s program (embedding into the '
+                        'latent, program head on the quantized latent)')
+    t.add_argument('--program_weight', type=float, default=0.1)
     t.add_argument('--per_track', type=int, default=0,
                    help='1: train on single-track windows (roll v2, one track and its own pedal per window), '
                         'logging val note F1 per instrument group; needs a corpus built with tracks')

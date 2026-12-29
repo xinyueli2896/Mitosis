@@ -61,7 +61,10 @@
 #           tracks per frame, cp-style), fine-tuned from INIT_CKPT (ckpt/rvq_v2b_crt05/last.ckpt;
 #           INIT_CKPT=none trains from scratch); RUN_NAME rvq_mt_track_q16. MT_MODE=group: the
 #           4-group roll v3 baseline (keys/guitar, bass, other, drums merged; [16, 89, T]), RUN_NAME
-#           rvq_mt_v3q16. TensorBoard logs val_note_f1{,_q8,_q12}_<group>; the pilot passes at
+#           rvq_mt_v3q16. MT_MODE=track_prog: the per-track codec whose codes also carry the track's
+#           program (read back by a program head; tutti_codec.py then stores no program), fine-tuned
+#           from rvq_mt_track_q16, RUN_NAME rvq_mt_trackprog_q16, logs val_program{,_vote}_acc_q{1,4,8,16}.
+#           TensorBoard logs val_note_f1{,_q8,_q12}_<group>; the pilot passes at
 #           about 0.85 per group at 8 and 12 codebooks.
 #
 # Train the codec on ONE GPU at BATCH_SIZE=32: the 2-GPU DDP run learned far
@@ -250,10 +253,17 @@ mt_train)
         [[ -z "$INIT_CKPT" ]] || need "$INIT_CKPT" "set INIT_CKPT to the CRT codec, or INIT_CKPT=none"
         MODE_ARGS=(--roll_version 2 --per_track 1 --prior_weight "${PRIOR_WEIGHT:-0.5}")
         LR="${LR:-1e-4}"; MAX_STEPS="${MAX_STEPS:-60000}" ;;
+    track_prog)  # per-track codec whose codes also represent the instrument, fine-tuned from the per-track codec
+        RUN_NAME="${RUN_NAME/#rvq_aria_pop909_r2q16d_s4/rvq_mt_trackprog_q16}"
+        INIT_CKPT="${INIT_CKPT:-$(best_ckpt rvq_mt_track_q16)}"
+        need "$INIT_CKPT" "train MT_MODE=track first, or set INIT_CKPT"
+        MODE_ARGS=(--roll_version 2 --per_track 1 --program_codes 1 --program_weight "${PROGRAM_WEIGHT:-0.1}"
+                   --prior_weight "${PRIOR_WEIGHT:-0.5}")
+        LR="${LR:-1e-4}"; MAX_STEPS="${MAX_STEPS:-30000}" ;;
     group)
         RUN_NAME="${RUN_NAME/#rvq_aria_pop909_r2q16d_s4/rvq_mt_v3q16}"
         MODE_ARGS=(--roll_version 3) ;;
-    *) echo "ERROR: MT_MODE is track or group" >&2; exit 1 ;;
+    *) echo "ERROR: MT_MODE is track, track_prog or group" >&2; exit 1 ;;
     esac
     python midi_rvq.py train --data "data/$MT_TRAIN" --val_data "data/$MT_VAL" --stride 4 --n_q 16 --q_dropout 0.5 \
         "${MODE_ARGS[@]}" --max_steps "${MAX_STEPS:-120000}" --batch_size "${BATCH_SIZE:-32}" --workers "${WORKERS:-6}" \
