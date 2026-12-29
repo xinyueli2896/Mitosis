@@ -929,6 +929,75 @@ def listen(args):
         print(f'{stem}_{{orig,recon}}.mid: {len(ref)} notes, note F1 {f1:.4f}', flush=True)
 
 
+def track_roller(corpus, i, k):
+    """(start_ms, n_frames) -> v2 roll of track k of corpus piece i alone (its notes, its own pedal), for
+    encode_piece with a per-track codec; drums keep their pitches."""
+    m = np.asarray(corpus.tracks(i)) == k
+    notes, kd = corpus.piece(i)[m], np.asarray(corpus.key_release(i))[m]
+    pt = np.asarray(corpus.pedal_tracks(i))
+    ped = pt[pt[:, 2] == k, :2] if len(pt) else np.zeros((0, 2), np.uint32)
+    drums = bool(len(notes)) and int(notes['program'][0]) == 127
+    return lambda a, t: notes_to_roll_v2(notes, kd, ped, a, t, keep_drums=drums)
+
+
+def _write_tracks(tracks, path):
+    """tracks: [(program, [(onset s, end s, pitch, velocity)])], one MIDI instrument per entry (two tracks with
+    one program stay two instruments)."""
+    import pretty_midi
+    pm = pretty_midi.PrettyMIDI()
+    for prog, notes in tracks:
+        ins = pretty_midi.Instrument(program=0 if prog == 127 else int(prog), is_drum=prog == 127)
+        ins.notes = [pretty_midi.Note(velocity=int(max(1, min(127, v))), pitch=int(p), start=t0, end=max(t1, t0 + 0.01))
+                     for t0, t1, p, v in notes]
+        pm.instruments.append(ins)
+    pm.write(path)
+
+
+def mt_listen(args):
+    """Multitrack round trip with a per-track codec: every track of a piece encoded alone, decoded, and written
+    back as its own instrument: <out>/<n>_piece<i>_{orig,recon}.mid, plus note F1 per track and per group in
+    <out>/summary.json. --depth decodes from the first N codebooks only."""
+    import json
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    model = load(args.ckpt, device)
+    c = Corpus(args.data)
+    if not c.has_tracks:
+        raise SystemExit(f'{args.data} has no track ids; rebuild it with preprocess_time_grid.py prep')
+    os.makedirs(args.out, exist_ok=True)
+    rng = np.random.default_rng(args.seed)
+    ids = [i for i in rng.permutation(len(c)) if len(np.unique(c.tracks(i))) >= args.min_tracks][:args.n]
+    per_group, rows = {g: [] for g in GROUP_NAMES}, []
+    for n, i in enumerate(ids):
+        n_frames = int(min(c.length_ms[i], args.seconds * 1000) // CODEC_MS) + 1
+        orig, recon, f1s = [], [], []
+        for k in np.unique(c.tracks(i)):
+            roller = track_roller(c, i, k)
+            notes = c.piece(i)[np.asarray(c.tracks(i)) == k]
+            prog = int(notes['program'][0])
+            ref = model.reference(roller(0, n_frames))
+            if not ref:
+                continue
+            codes = encode_piece(model, roller, n_frames, device)[:, :args.depth or None]
+            probs = decode_probs(model, codes, device)
+            est = model.readout(probs)
+            f1 = note_f1(ref, est)[2]
+            g = GROUP_NAMES[int(program_group([prog])[0])]
+            per_group[g].append(f1)
+            f1s.append((int(k), prog, g, len(ref), round(f1, 4)))
+            sec = CODEC_MS / 1000
+            orig.append((prog, [(t0 * sec, t1 * sec, kk + LOW, v) for t0, t1, kk, v in ref]))
+            recon.append((prog, [(t0 * sec, t1 * sec, kk + LOW, v) for t0, t1, kk, v in est]))
+        stem = os.path.join(args.out, f'{n:02d}_piece{i}')
+        _write_tracks(orig, stem + '_orig.mid')
+        _write_tracks(recon, stem + '_recon.mid')
+        rows.append(dict(piece=int(i), tracks=[dict(track=a, program=b, group=g, notes=m, f1=f) for a, b, g, m, f in f1s]))
+        print(f'{stem}: {len(f1s)} tracks, note F1 ' + ' '.join(f'{g}:{f:.3f}' for _, _, g, _, f in f1s), flush=True)
+    summ = {g: dict(tracks=len(v), mean_f1=round(float(np.mean(v)), 4)) for g, v in per_group.items() if v}
+    print('per group:', json.dumps(summ))
+    with open(os.path.join(args.out, 'summary.json'), 'w') as f:
+        json.dump(dict(ckpt=args.ckpt, depth=args.depth, seconds=args.seconds, groups=summ, pieces=rows), f, indent=1)
+
+
 def evaluate(args):
     """Whole-piece reconstruction: encode, decode, note F1 against the input (read at 20 ms).
 
@@ -1058,11 +1127,20 @@ def main():
     li.add_argument('--threshold', type=float, default=0.5)
     li.add_argument('--min_gap', type=int, default=0)
     li.add_argument('--frame_threshold', type=float, default=0.5)
+    ml = sub.add_parser('mt_listen', help='multitrack round trip with a per-track codec')
+    ml.add_argument('--ckpt', required=True)
+    ml.add_argument('--data', required=True, help='a corpus built with track ids')
+    ml.add_argument('--out', required=True)
+    ml.add_argument('--n', type=int, default=8)
+    ml.add_argument('--min_tracks', type=int, default=3)
+    ml.add_argument('--seconds', type=float, default=60.0)
+    ml.add_argument('--depth', type=int, default=0, help='decode from the first N codebooks (0: all)')
+    ml.add_argument('--seed', type=int, default=0)
     x = sub.add_parser('export')
     x.add_argument('--ckpt', required=True)
     x.add_argument('--data', required=True)
     args = ap.parse_args()
-    {'train': train, 'eval': evaluate, 'listen': listen, 'export': export}[args.stage](args)
+    {'train': train, 'eval': evaluate, 'listen': listen, 'export': export, 'mt_listen': mt_listen}[args.stage](args)
 
 
 if __name__ == '__main__':

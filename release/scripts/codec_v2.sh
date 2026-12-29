@@ -72,7 +72,7 @@
 #   MAESTRO_MIDI_ROOT (duet/data/maestro-v3.0.0-midi), ARIA_FILES (150000),
 #   RUN_NAME (rvq_aria_pop909_r2q16d_s4), MIX_FRAC (0.2), DIAG_PIECES (30)
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-STAGE="${1:?usage: codec_v2.sh tb|data|data_big|data_pruned|mt_data|mt_train|train|diag|code_stats|ar|ar_check|ar_eval|ar_sample}"
+STAGE="${1:?usage: codec_v2.sh tb|mt_listen|data|data_big|data_pruned|mt_data|mt_train|train|diag|code_stats|ar|ar_check|ar_eval|ar_sample}"
 
 ARIA="aria_colab_r"; POP="pop909_midi_r"; MAE="maestro_val_midi_r"
 ARIA_FULL="aria_full_r"; POPX="pop909_pop1k7_r"; MAET="maestro_train_r"   # data_big
@@ -209,6 +209,16 @@ PY
 tb)  # latest logged scalars of run TB_RUN (default RUN_NAME) matching TB_PAT (default 'val_'), via scripts/tb_last.py
     python "$ROOT/scripts/tb_last.py" "tb_logs/${TB_RUN:-$RUN_NAME}" "${TB_PAT:-val_}"
     ls "ckpt/${TB_RUN:-$RUN_NAME}" 2>/dev/null || true
+    ;;
+mt_listen)  # multitrack round trip of MT_N (8) GigaMIDI val pieces with >= 3 tracks, first MT_SECONDS (60) s,
+            # at each depth in MT_DEPTHS (8 16): orig/recon MIDI + per-track F1 in temp/mt_listen/<run>_q<depth>
+    R="${RUN_NAME/#rvq_aria_pop909_r2q16d_s4/rvq_mt_track_q16}"
+    C=${CODEC_CKPT:-$(best_ckpt "$R")}; [[ -n "$C" && -f "$C" ]] || { echo "ERROR: no checkpoint for $R" >&2; exit 1; }
+    echo "codec $C"
+    for depth in ${MT_DEPTHS:-8 16}; do
+        python midi_rvq.py mt_listen --ckpt "$C" --data "data/$MT_VAL" --out "temp/mt_listen/${R}_q$depth" \
+            --n "${MT_N:-8}" --seconds "${MT_SECONDS:-60}" --depth "$depth"
+    done
     ;;
 mt_train)
     for c in $MT_TRAIN $MT_VAL; do need "data/$c.track.bin" "run codec_v2.sh mt_data first"; done
